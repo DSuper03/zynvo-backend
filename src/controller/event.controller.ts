@@ -3,6 +3,7 @@ import { logger } from '../utils/logger';
 import { prisma } from '../db/db';
 import { EventSchema } from '../types/formtypes';
 import { generateRequestId, generateUUID, sendErrorResponse } from '../utils/helper';
+import { isCalendarDate, registrationTimingError, validateEventDates } from '../worker/utils/eventTime';
 import { Prisma, PrismaClient } from '@prisma/client';
 import app from '..';
 
@@ -26,6 +27,7 @@ const eventSelectBase = {
     endDate: true,
     applicationStartDate: true,
     applicationEndDate: true,
+    applicationStatus: true,
     university: true,
     collegeStudentsOnly: true,
     contactEmail: true,
@@ -704,7 +706,9 @@ export const registerForEvent = async (req: Request, res: Response): Promise<voi
                     select: { attendees: true }
                 },
                 acceptanceBased: true,
+                endDate: true,
                 applicationStatus: true,
+                applicationStartDate: true,
                 applicationEndDate: true,
                 customQuestions: {
                     where: { required: true },
@@ -719,20 +723,11 @@ export const registerForEvent = async (req: Request, res: Response): Promise<voi
             return;
         }
 
-        // Enforce the registration window: closed status or a past application end date blocks new sign-ups.
-        if (event.applicationStatus && event.applicationStatus.toLowerCase() !== 'open') {
-            logger.warn(`[${requestId}] Registration closed (applicationStatus)`, { eventId, applicationStatus: event.applicationStatus });
-            sendErrorResponse(res, requestId, 'Registration is closed for this event', 400);
+        const timingError = registrationTimingError(event);
+        if (timingError) {
+            logger.warn(`[${requestId}] ${timingError}`, { eventId });
+            sendErrorResponse(res, requestId, timingError, 400);
             return;
-        }
-
-        if (event.applicationEndDate) {
-            const deadline = new Date(event.applicationEndDate);
-            if (!Number.isNaN(deadline.getTime()) && deadline.getTime() < Date.now()) {
-                logger.warn(`[${requestId}] Registration deadline passed`, { eventId, applicationEndDate: event.applicationEndDate });
-                sendErrorResponse(res, requestId, 'Registration is closed for this event', 400);
-                return;
-            }
         }
 
         // Ensure every required custom question has been answered.
@@ -2086,6 +2081,7 @@ export const checkEventDates = async (req: Request, res: Response): Promise<void
     });
 
     try {
+        const { start, end, errors, warnings } = validateEventDates(req.body);
         const validationResults: {
             isValid: boolean;
             errors: string[];
@@ -2093,49 +2089,26 @@ export const checkEventDates = async (req: Request, res: Response): Promise<void
             info: string[];
             sameDayEventsAllowed: boolean;
             existingEvents?: any[];
-        } = {
-            isValid: true,
-            errors: [],
-            warnings: [],
-            info: [],
-            // Multiple events on the same day are explicitly allowed; overlap is informational only.
-            sameDayEventsAllowed: true
-        };
+        } = { isValid: errors.length === 0, errors, warnings, info: [], sameDayEventsAllowed: true };
 
-        const now = new Date();
-        
-        // Parse dates
-        const startDate = eventStartDate ? new Date(eventStartDate) : null;
-        const endDate = eventEndDate ? new Date(eventEndDate) : null;
-        const appStartDate = applicationStartDate ? new Date(applicationStartDate) : null;
-        const appEndDate = applicationEndDate ? new Date(applicationEndDate) : null;
-
-        // Validate event dates
-        if (startDate && endDate) {
-            if (startDate >= endDate) {
-                validationResults.isValid = false;
-                validationResults.errors.push('Event start date must be before event end date');
-            }
-
-            if (startDate < now) {
-                validationResults.warnings.push('Event start date is in the past');
-            }
-
+        if (validationResults.isValid && start !== null && end !== null) {
+            const rangeStart = isCalendarDate(eventStartDate) ? eventStartDate.trim() : new Date(start).toISOString();
+            const rangeEnd = new Date(end - 1).toISOString();
             // Check for existing events on the same date range
             const existingEvents = await prisma.event.findMany({
                 where: {
                     OR: [
                         {
-                            startDate: { lte: startDate.toISOString() },
-                            endDate: { gte: startDate.toISOString() }
+                            startDate: { lte: rangeStart },
+                            endDate: { gte: rangeStart }
                         },
                         {
-                            startDate: { lte: endDate.toISOString() },
-                            endDate: { gte: endDate.toISOString() }
+                            startDate: { lte: rangeEnd },
+                            endDate: { gte: rangeEnd }
                         },
                         {
-                            startDate: { gte: startDate.toISOString() },
-                            endDate: { lte: endDate.toISOString() }
+                            startDate: { gte: rangeStart },
+                            endDate: { lte: rangeEnd }
                         }
                     ]
                 },
@@ -2156,27 +2129,6 @@ export const checkEventDates = async (req: Request, res: Response): Promise<void
                 validationResults.existingEvents = existingEvents;
                 validationResults.info.push(`${existingEvents.length} other event(s) exist during the same period. This does not prevent creating your event.`);
             }
-        }
-
-        // Validate application dates
-        if (appStartDate && appEndDate) {
-            if (appStartDate >= appEndDate) {
-                validationResults.isValid = false;
-                validationResults.errors.push('Application start date must be before application end date');
-            }
-
-            if (appEndDate < now) {
-                validationResults.warnings.push('Application end date is in the past');
-            }
-        }
-
-        // Check application dates vs event dates
-        if (appStartDate && startDate && appStartDate >= startDate) {
-            validationResults.warnings.push('Application start date is on or after event start date');
-        }
-
-        if (appEndDate && startDate && appEndDate > startDate) {
-            validationResults.warnings.push('Application end date is after event start date');
         }
 
         logger.info(`[${requestId}] Event date validation completed`, {

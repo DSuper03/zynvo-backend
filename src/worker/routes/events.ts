@@ -11,6 +11,7 @@ import { sameCollege, isPlaceholderCollege } from '../utils/college';
 import { createNotification, sendToMany } from '../utils/notification';
 import { notifyCheckedIn, notifyUsersOfPublicEvent, notifyCoreTeamOfEvent, notifyEventAnnouncement, notifyEventCancelled, notifyEventChanges, notifyEventDecision, notifyFollowersOfRegistration } from '../utils/event-notifications';
 import type { FcmConfig } from '../fcm';
+import { isCalendarDate, registrationTimingError, validateEventDates } from '../utils/eventTime';
 
 const router = new Hono<HonoEnv>();
 
@@ -105,7 +106,7 @@ const eventSelectBase = {
   id: true, EventName: true, description: true, tagline: true, EventMode: true,
   EventType: true, EventUrl: true, Venue: true, TeamSize: true, clubName: true,
   clubId: true, prizes: true, startDate: true, endDate: true,
-  applicationStartDate: true, applicationEndDate: true, university: true,
+  applicationStartDate: true, applicationEndDate: true, applicationStatus: true, university: true,
   collegeStudentsOnly: true, contactEmail: true, contactPhone: true,
   participationFee: true, posterUrl: true, createdAt: true,
   link1: true, link2: true, link3: true, whatsappLink: true,
@@ -356,7 +357,11 @@ router.post('/register/:id', authMiddleware, async (c) => {
   try {
     const event = await prisma.event.findUnique({
       where: { id: eventId },
-      select: { id: true, clubId: true, coreTeamOnly: true, maxParticipants: true, collegeStudentsOnly: true, university: true, customQuestions: true },
+      select: {
+        id: true, clubId: true, coreTeamOnly: true, maxParticipants: true, collegeStudentsOnly: true,
+        university: true, customQuestions: true, endDate: true, applicationStartDate: true,
+        applicationEndDate: true, applicationStatus: true,
+      },
     });
     if (!event) return jsonError(c, requestId, 'Event not found', 404);
 
@@ -366,6 +371,9 @@ router.post('/register/:id', authMiddleware, async (c) => {
 
     const existing = await prisma.userEvents.findUnique({ where: { userId_eventId: { userId, eventId } } });
     if (existing) return jsonError(c, requestId, 'You are already registered', 409);
+
+    const timingError = registrationTimingError(event);
+    if (timingError) return jsonError(c, requestId, timingError, 400);
 
     if (event.maxParticipants) {
       const count = await prisma.userEvents.count({ where: { eventId } });
@@ -457,29 +465,18 @@ const managesEventClub = async (prisma: any, eventId: string, userId: string) =>
 
 router.post('/checkEventDates', async (c) => {
   const requestId = generateRequestId();
-  const { eventStartDate, eventEndDate, applicationStartDate, applicationEndDate } = await readJson(c);
+  const fields = (await readJson(c)) ?? {};
   const prisma = c.get('prisma');
   try {
+    const { start, end, errors, warnings } = validateEventDates(fields);
     const result: {
       isValid: boolean; errors: string[]; warnings: string[]; info: string[];
       sameDayEventsAllowed: boolean; existingEvents?: any[];
-    } = { isValid: true, errors: [], warnings: [], info: [], sameDayEventsAllowed: true };
+    } = { isValid: errors.length === 0, errors, warnings, info: [], sameDayEventsAllowed: true };
 
-    const now = new Date();
-    const startDate = eventStartDate ? new Date(eventStartDate) : null;
-    const endDate = eventEndDate ? new Date(eventEndDate) : null;
-    const appStartDate = applicationStartDate ? new Date(applicationStartDate) : null;
-    const appEndDate = applicationEndDate ? new Date(applicationEndDate) : null;
-
-    if (startDate && endDate) {
-      if (startDate > endDate) {
-        result.isValid = false;
-        result.errors.push('Event start date must be before event end date');
-      }
-      if (startDate < now) result.warnings.push('Event start date is in the past');
-
-      const s = startDate.toISOString();
-      const e = endDate.toISOString();
+    if (result.isValid && start !== null && end !== null) {
+      const s = isCalendarDate(fields.eventStartDate) ? fields.eventStartDate.trim() : new Date(start).toISOString();
+      const e = new Date(end - 1).toISOString();
       const existingEvents = await prisma.event.findMany({
         where: {
           OR: [
@@ -496,20 +493,6 @@ router.post('/checkEventDates', async (c) => {
         result.existingEvents = existingEvents;
         result.info.push(`${existingEvents.length} other event(s) exist during the same period. This does not prevent creating your event.`);
       }
-    }
-
-    if (appStartDate && appEndDate) {
-      if (appStartDate > appEndDate) {
-        result.isValid = false;
-        result.errors.push('Application start date must be before application end date');
-      }
-      if (appEndDate < now) result.warnings.push('Application end date is in the past');
-    }
-    if (appStartDate && startDate && appStartDate >= startDate) {
-      result.warnings.push('Application start date is on or after event start date');
-    }
-    if (appEndDate && startDate && appEndDate > startDate) {
-      result.warnings.push('Application end date is after event start date');
     }
 
     return c.json({ msg: 'Event dates validated', ...result }, 200);
@@ -639,7 +622,7 @@ router.post('/registerEvent', authMiddleware, async (c) => {
       select: {
         isPaid: true, EventName: true, clubId: true, coreTeamOnly: true, collegeStudentsOnly: true, university: true, maxParticipants: true,
         _count: { select: { attendees: true } },
-        acceptanceBased: true, applicationStatus: true, applicationEndDate: true,
+        acceptanceBased: true, endDate: true, applicationStatus: true, applicationStartDate: true, applicationEndDate: true,
         customQuestions: { where: { required: true }, select: { id: true, label: true } },
       },
     });
@@ -649,15 +632,8 @@ router.post('/registerEvent', authMiddleware, async (c) => {
       return jsonError(c, requestId, 'This event is restricted to the hosting club’s core team', 403);
     }
 
-    if (event.applicationStatus && event.applicationStatus.toLowerCase() !== 'open') {
-      return jsonError(c, requestId, 'Registration is closed for this event', 400);
-    }
-    if (event.applicationEndDate) {
-      const deadline = new Date(event.applicationEndDate);
-      if (!Number.isNaN(deadline.getTime()) && deadline.getTime() < Date.now()) {
-        return jsonError(c, requestId, 'Registration is closed for this event', 400);
-      }
-    }
+    const timingError = registrationTimingError(event);
+    if (timingError) return jsonError(c, requestId, timingError, 400);
 
     const answers: any[] = Array.isArray(customAnswers) ? customAnswers : [];
     if (event.customQuestions.length > 0) {
