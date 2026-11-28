@@ -35,7 +35,7 @@ function platformAlert(data?: Record<string, string>) {
   let channelId = 'new_posts';
   if (type === 'event_registration' || type === 'registration_review_reminder' || type === 'registration_review') {
     channelId = 'event_registrations';
-  } else if (type === 'club_event' || type === 'waitlist' || type.startsWith('event_') || type.startsWith('team_')) {
+  } else if (type === 'kolkata_event' || type === 'club_event' || type === 'waitlist' || type.startsWith('event_') || type.startsWith('team_')) {
     channelId = 'events';
   } else if (type.startsWith('club_') || type.startsWith('core_')) {
     channelId = 'clubs';
@@ -218,16 +218,22 @@ export async function sendToTopic(
   topic: string,
   notification: { title: string; body: string },
   data?: Record<string, string>,
+  options?: { ttlSeconds?: number },
 ): Promise<void> {
   const accessToken = await getAccessToken(cfg);
   const url = `https://fcm.googleapis.com/v1/projects/${cfg.projectId}/messages:send`;
 
+  const alert = platformAlert(data);
   const body = {
     message: {
       topic,
       notification,
       ...(data ? { data } : {}),
-        ...platformAlert(data),
+      ...alert,
+      android: {
+        ...alert.android,
+        ...(options?.ttlSeconds !== undefined ? { ttl: options.ttlSeconds + 's' } : {}),
+      },
     },
   };
 

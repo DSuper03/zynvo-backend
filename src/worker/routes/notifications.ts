@@ -15,6 +15,8 @@ import {
 } from '../fcm';
 import { broadcast } from '../utils/notification';
 import { DROP_TOPIC } from '../campus-drop/tick';
+import { KOLKATA_TOPIC } from '../kolkata-curation';
+import { campusArea, isKolkataArea, kolkataTopic, kolkataTopics } from '../kolkata-areas';
 
 const router = new Hono<HonoEnv>();
 
@@ -49,6 +51,10 @@ router.post('/register', authMiddleware, async (c) => {
 
   const prisma = c.get('prisma') as any;
   try {
+    const syncCampus = c.env.KOLKATA_BOT_TOKEN && normalizedPlatform === 'android';
+    const previous = syncCampus
+      ? await prisma.deviceToken.findUnique({ where: { token }, select: { userId: true } })
+      : null;
     const device = await prisma.deviceToken.upsert({
       where: { token },
       create: { token, userId, platform: normalizedPlatform },
@@ -65,7 +71,23 @@ router.post('/register', authMiddleware, async (c) => {
         if (optedOut) await unsubscribeTokenFromTopic(fcmCfg, token, DROP_TOPIC);
         else await subscribeTokenToTopic(fcmCfg, token, DROP_TOPIC);
       };
-      const results = await Promise.allSettled([subscribeTokenToTopic(fcmCfg, token, ALL_USERS_TOPIC), syncDrop()]);
+      const syncKolkata = async () => {
+        if (!syncCampus) return;
+        const subscription = await prisma.kolkataAlertSubscriber.findUnique({ where: { userId } });
+        if (!subscription && previous?.userId === userId) return;
+        const inferredArea = subscription && !subscription.area
+          ? campusArea((await prisma.user.findUnique({ where: { id: userId }, select: { collegeName: true } }))?.collegeName)
+          : null;
+        const area = isKolkataArea(subscription?.area) ? subscription.area : inferredArea;
+        const topic = area ? kolkataTopic(area) : null;
+        for (const stale of [KOLKATA_TOPIC, ...kolkataTopics]) {
+          if (stale !== topic) await unsubscribeTokenFromTopic(fcmCfg, token, stale);
+        }
+        if (topic) await subscribeTokenToTopic(fcmCfg, token, topic);
+      };
+      const results = await Promise.allSettled([
+        subscribeTokenToTopic(fcmCfg, token, ALL_USERS_TOPIC), syncDrop(), syncKolkata(),
+      ]);
       topicsSynced = results.every((result) => result.status === 'fulfilled');
       for (const result of results) {
         if (result.status === 'rejected') logger.warn(`[${requestId}] Push topic sync failed`, { error: String(result.reason) });
@@ -95,7 +117,8 @@ router.post('/unregister', authMiddleware, async (c) => {
 
   const fcmCfg = getFcmCfg(c);
   if (isFcmConfigured(fcmCfg)) {
-    const results = await Promise.allSettled([ALL_USERS_TOPIC, DROP_TOPIC].map((topic) => unsubscribeTokenFromTopic(fcmCfg, token, topic)));
+    const topics = c.env.KOLKATA_BOT_TOKEN ? [ALL_USERS_TOPIC, DROP_TOPIC, KOLKATA_TOPIC, ...kolkataTopics] : [ALL_USERS_TOPIC, DROP_TOPIC];
+    const results = await Promise.allSettled(topics.map((topic) => unsubscribeTokenFromTopic(fcmCfg, token, topic)));
     if (results.some((result) => result.status === 'rejected')) {
       logger.warn(`[${requestId}] Push topic cleanup failed`);
     }
