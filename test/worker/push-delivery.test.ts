@@ -1,6 +1,6 @@
 import { generateKeyPairSync } from 'node:crypto';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { sendToDeviceTokens, sendToTopic, subscribeTokenToTopic } from '../../src/worker/fcm';
+import { clearAccessTokenCache, sendToDeviceTokens, sendToTopic, subscribeTokenToTopic } from '../../src/worker/fcm';
 
 const config = {
   projectId: 'test-project',
@@ -12,6 +12,7 @@ const copy = { title: 'You are in!', body: 'Your ticket is ready.' };
 const fetchMock = vi.fn<typeof fetch>();
 
 beforeEach(() => {
+  clearAccessTokenCache();
   fetchMock.mockReset();
   fetchMock.mockResolvedValueOnce(Response.json({ access_token: 'test-access-token' }));
   vi.stubGlobal('fetch', fetchMock);

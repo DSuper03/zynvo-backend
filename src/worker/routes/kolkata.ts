@@ -2,7 +2,8 @@
 import { html } from 'hono/html';
 import type { CFEnv, HonoEnv } from '../types';
 import { authMiddleware } from '../middleware/auth';
-import { isFcmConfigured, subscribeTokensToTopic, unsubscribeTokenFromTopic } from '../fcm';
+import { isFcmConfigured, subscribeTokensToTopic, unsubscribeTokensFromTopic } from '../fcm';
+import { logger } from '../logger';
 import { KOLKATA_TOPIC, kolkataReviewButtons, kolkataTelegram } from '../kolkata-curation';
 import { campusArea, isKolkataArea, kolkataAreas, kolkataTopic, kolkataTopics, lunchWindow } from '../kolkata-areas';
 import { readKccEvent } from '../kolkata-source';
@@ -44,9 +45,8 @@ router.put('/alerts', authMiddleware, async (c) => {
     const devices = await prisma.deviceToken.findMany({ where: { userId, platform: 'android' }, select: { token: true } });
     const tokens = devices.map(({ token }) => token);
     const target = body.enabled && area ? kolkataTopic(area) : null;
-    for (const topic of [KOLKATA_TOPIC, ...kolkataTopics]) {
-      if (topic !== target) for (const token of tokens) await unsubscribeTokenFromTopic(fcm, token, topic);
-    }
+    const stale = [KOLKATA_TOPIC, ...kolkataTopics].filter((topic) => topic !== target);
+    await Promise.all(stale.map((topic) => unsubscribeTokensFromTopic(fcm, tokens, topic)));
     if (target && area) {
       await subscribeTokensToTopic(fcm, tokens, target);
       await prisma.kolkataAlertSubscriber.upsert({ where: { userId }, create: { userId, area }, update: { area } });
@@ -54,7 +54,8 @@ router.put('/alerts', authMiddleware, async (c) => {
       await prisma.kolkataAlertSubscriber.deleteMany({ where: { userId } });
     }
     return c.json({ enabled: body.enabled, area });
-  } catch {
+  } catch (err: any) {
+    logger.error('Kolkata alert toggle failed', { enabled: body.enabled, error: err?.message ?? String(err) });
     return c.json({ msg: 'Could not change Kolkata alerts. Try again.' }, 503);
   }
 });
