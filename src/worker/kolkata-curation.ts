@@ -3,6 +3,7 @@ import type { CFEnv } from './types';
 import { listKccEvents, readKccEvent } from './kolkata-source';
 import { logger } from './logger';
 import { kolkataAreas, type KolkataArea } from './kolkata-areas';
+import { ensureKolkataWebhook, kolkataBotToken, kolkataReviewChat } from './kolkata-bot';
 
 export const KOLKATA_TOPIC = 'kolkata_events';
 
@@ -15,7 +16,7 @@ export function kolkataReviewButtons(id: string, area?: KolkataArea) {
 }
 
 export async function kolkataTelegram(env: CFEnv, method: string, payload: object) {
-  const response = await fetch('https://api.telegram.org/bot' + env.KOLKATA_BOT_TOKEN + '/' + method, {
+  const response = await fetch('https://api.telegram.org/bot' + kolkataBotToken(env) + '/' + method, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -28,7 +29,13 @@ export async function kolkataTelegram(env: CFEnv, method: string, payload: objec
 }
 
 export async function scanKolkataEvents(env: CFEnv) {
-  if (!env.KOLKATA_BOT_TOKEN || !env.KOLKATA_REVIEWER_ID || !env.KOLKATA_WEBHOOK_SECRET) return;
+  const reviewChat = kolkataReviewChat(env);
+  if (!kolkataBotToken(env) || !reviewChat) {
+    logger.warn('Kolkata review bot is not configured; no listings sent');
+    return;
+  }
+  // Without the webhook the review buttons do nothing, so fix it before sending.
+  await ensureKolkataWebhook(env).catch(() => logger.warn('Kolkata review webhook could not be set'));
   const prisma = createPrismaClient(env.DATABASE_URL);
   try {
     const listings = (await listKccEvents()).map((url) => ({
@@ -59,7 +66,7 @@ export async function scanKolkataEvents(env: CFEnv) {
           if (!inserted.count) continue;
         }
         const result = await kolkataTelegram(env, 'sendMessage', {
-          chat_id: env.KOLKATA_REVIEWER_ID,
+          chat_id: reviewChat,
           text: [event.title, event.dateLabel, event.venue, event.priceLabel ?? 'Price: see organizer', event.sourceUrl].join('\n'),
           link_preview_options: { is_disabled: true },
           reply_markup: kolkataReviewButtons(event.id),
