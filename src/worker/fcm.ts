@@ -120,10 +120,27 @@ async function buildServiceAccountJwt(cfg: FcmConfig): Promise<string> {
 
 /**
  * Exchange a service-account JWT for a short-lived Google OAuth2 access token.
- * In production you'd cache this token for up to 1 hour; for Workers the
- * per-request overhead is small enough to skip caching initially.
+ * Cached per isolate until shortly before it expires, so a request that makes
+ * several FCM calls signs one JWT and spends one subrequest on OAuth.
  */
-async function getAccessToken(cfg: FcmConfig): Promise<string> {
+const tokenCache = new Map<string, { token: Promise<string>; expiresAt: number }>();
+
+/** Test hook: forget cached access tokens. */
+export const clearAccessTokenCache = () => tokenCache.clear();
+
+function getAccessToken(cfg: FcmConfig): Promise<string> {
+  const cached = tokenCache.get(cfg.clientEmail);
+  if (cached && cached.expiresAt > Date.now()) return cached.token;
+  // Cache the pending request so parallel calls share one OAuth exchange.
+  const entry = { token: fetchAccessToken(cfg), expiresAt: Date.now() + 55 * 60_000 };
+  tokenCache.set(cfg.clientEmail, entry);
+  entry.token.catch(() => {
+    if (tokenCache.get(cfg.clientEmail) === entry) tokenCache.delete(cfg.clientEmail);
+  });
+  return entry.token;
+}
+
+async function fetchAccessToken(cfg: FcmConfig): Promise<string> {
   const jwt = await buildServiceAccountJwt(cfg);
 
   const resp = await fetch('https://oauth2.googleapis.com/token', {
@@ -285,6 +302,18 @@ export async function subscribeTokensToTopic(
   const batchSize = 1000;
   for (let offset = 0; offset < tokens.length; offset += batchSize) {
     await manageTopicSubscription(cfg, tokens.slice(offset, offset + batchSize), topic, 'batchAdd');
+  }
+}
+
+/** Unsubscribe up to 1000 tokens from a topic in one call (IID batchRemove). */
+export async function unsubscribeTokensFromTopic(
+  cfg: FcmConfig,
+  tokens: string[],
+  topic: string,
+): Promise<void> {
+  const batchSize = 1000;
+  for (let offset = 0; offset < tokens.length; offset += batchSize) {
+    await manageTopicSubscription(cfg, tokens.slice(offset, offset + batchSize), topic, 'batchRemove');
   }
 }
 
