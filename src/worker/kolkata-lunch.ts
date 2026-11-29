@@ -2,20 +2,22 @@
 import { isFcmConfigured, sendToTopic } from './fcm';
 import { kolkataAreas, isKolkataArea, kolkataTopic, lunchWindow } from './kolkata-areas';
 import { kolkataTelegram } from './kolkata-curation';
+import { kolkataBotToken, kolkataReviewChat } from './kolkata-bot';
 import { readKccEvent } from './kolkata-source';
 import { logger } from './logger';
 import type { CFEnv } from './types';
 
 export async function deliverKolkataLunchAlerts(env: CFEnv, now = new Date()) {
   const window = lunchWindow(now);
-  if (!window.open || !env.KOLKATA_BOT_TOKEN || !env.KOLKATA_REVIEWER_ID) return;
+  const reviewChat = kolkataReviewChat(env);
+  if (!window.open || !kolkataBotToken(env) || !reviewChat) return;
   const fcm = {
     projectId: env.FIREBASE_PROJECT_ID, clientEmail: env.FIREBASE_CLIENT_EMAIL, privateKey: env.FIREBASE_PRIVATE_KEY,
   };
   if (!isFcmConfigured(fcm)) return;
   const prisma = createPrismaClient(env.DATABASE_URL);
   async function tellReviewer(text: string) {
-    await kolkataTelegram(env, 'sendMessage', { chat_id: env.KOLKATA_REVIEWER_ID, text }).catch(() => undefined);
+    await kolkataTelegram(env, 'sendMessage', { chat_id: reviewChat, text }).catch(() => undefined);
   }
   try {
     const pending = await prisma.curatedKolkataEvent.findMany({
