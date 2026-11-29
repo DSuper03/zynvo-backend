@@ -347,7 +347,9 @@ async function manageTopicSubscription(
   const { results } = await response.json() as { results?: Array<{ error?: string }> };
   if (results?.length !== tokens.length) throw new Error(`FCM returned incomplete ${action} results for ${topic}`);
   const errors = results.flatMap(({ error }) => error ? [error] : []);
-  const retryable = errors.find((error) => !['NOT_FOUND', 'INVALID_ARGUMENT'].includes(error));
+  // Per-token errors that retrying can't fix: the token is gone, malformed, or
+  // was issued for another Firebase project (old builds / reinstalls).
+  const retryable = errors.find((error) => !['NOT_FOUND', 'INVALID_ARGUMENT', 'PERMISSION_DENIED'].includes(error));
   if (retryable || (strict && errors.length)) {
     throw new Error(`FCM ${action} rejected ${topic}: ${retryable ?? errors[0]}`);
   }
