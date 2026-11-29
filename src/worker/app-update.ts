@@ -1,7 +1,7 @@
 import { createPrismaClient } from './db';
 import type { CFEnv } from './types';
 import type { FcmConfig } from './fcm';
-import { isFcmConfigured, sendToTopic } from './fcm';
+import { ZYNVO_PUSH_LOGO, isFcmConfigured, sendToTopic } from './fcm';
 import { logger } from './logger';
 import { appUpdateCopy, parseExpoManifest, shouldAnnounceAppUpdate, type LiveAppUpdate } from './app-update-policy';
 
@@ -95,7 +95,7 @@ export async function announceLiveAppUpdate(env: CFEnv): Promise<void> {
       privateKey: env.FIREBASE_PRIVATE_KEY,
     };
     if (isFcmConfigured(fcm)) {
-      await sendToTopic(fcm, 'all_users', copy, { type: 'app_update', updateId: update.id });
+      await sendToTopic(fcm, 'all_users', { ...copy, image: ZYNVO_PUSH_LOGO }, { type: 'app_update', updateId: update.id });
     }
     await env.ALERTS_KV.put(key, update.id);
   } finally {
