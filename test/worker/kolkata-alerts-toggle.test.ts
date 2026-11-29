@@ -59,3 +59,23 @@ it('toggles alerts for a user with many devices in a handful of subrequests', as
   expect(fetchMock).toHaveBeenCalledTimes(4);
   expect(prisma.kolkataAlertSubscriber.deleteMany).toHaveBeenCalled();
 });
+
+it('skips a device token from another Firebase project instead of failing the toggle', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+    if (url.includes('oauth2')) return Response.json({ access_token: 'access', expires_in: 3600 });
+    const { registration_tokens } = JSON.parse(String(init?.body));
+    return Response.json({ results: registration_tokens.map((t: string) => (t === 'foreign' ? { error: 'PERMISSION_DENIED' } : {})) });
+  }));
+  const prisma = {
+    user: { findUnique: vi.fn().mockResolvedValue({ collegeName: null }) },
+    deviceToken: { findMany: vi.fn().mockResolvedValue([{ token: 'foreign' }, { token: 'current' }]) },
+    kolkataAlertSubscriber: { upsert: vi.fn(), deleteMany: vi.fn() },
+  };
+  const app = new Hono();
+  app.use('*', async (c, next) => { c.set('prisma' as never, prisma as never); await next(); });
+  app.route('/', router);
+  const env = { FIREBASE_PROJECT_ID: 'p', FIREBASE_CLIENT_EMAIL: 'svc@test', FIREBASE_PRIVATE_KEY: await testPrivateKey() };
+  const res = await app.request('/alerts', { method: 'PUT', body: JSON.stringify({ enabled: true, area: 'beliaghata' }) }, env);
+  expect(res.status).toBe(200);
+  expect(prisma.kolkataAlertSubscriber.upsert).toHaveBeenCalled();
+});
