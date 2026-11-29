@@ -9,6 +9,23 @@ import { logger } from './logger';
 
 export const ALL_USERS_TOPIC = 'all_users';
 
+/** Full-colour Zynvo logo for app-wide pushes (the small status-bar icon is always one colour). */
+export const ZYNVO_PUSH_LOGO = 'https://www.zynvosocial.com/zynvo-new-logo.png';
+
+/** Title and body, plus an optional picture shown on the right and expanded on Android. */
+export type PushContent = { title: string; body: string; image?: string | null };
+
+/** FCM fetches the picture itself, so only absolute https URLs are sent. */
+export function pushImage(value?: string | null): string | undefined {
+  const url = value?.trim();
+  return url && url.length <= 2048 && /^https:\/\/[^\s]+$/i.test(url) ? url : undefined;
+}
+
+function fcmNotification({ title, body, image }: PushContent) {
+  const picture = pushImage(image);
+  return picture ? { title, body, image: picture } : { title, body };
+}
+
 // ── Types ─────────────────────────────────────────────────────
 
 export type FcmConfig = {
@@ -147,7 +164,7 @@ export class FcmNotConfiguredError extends Error {
 export async function sendToDeviceTokens(
   cfg: FcmConfig,
   tokens: string[],
-  notification: { title: string; body: string },
+  notification: PushContent,
   data?: Record<string, string>,
 ): Promise<DeviceTokenPushResult> {
   if (tokens.length === 0) {
@@ -172,7 +189,7 @@ export async function sendToDeviceTokens(
         const body = {
           message: {
             token,
-            notification,
+            notification: fcmNotification(notification),
             ...(data ? { data } : {}),
             ...alert,
           },
@@ -216,7 +233,7 @@ export async function sendToDeviceTokens(
 export async function sendToTopic(
   cfg: FcmConfig,
   topic: string,
-  notification: { title: string; body: string },
+  notification: PushContent,
   data?: Record<string, string>,
   options?: { ttlSeconds?: number },
 ): Promise<void> {
@@ -227,7 +244,7 @@ export async function sendToTopic(
   const body = {
     message: {
       topic,
-      notification,
+      notification: fcmNotification(notification),
       ...(data ? { data } : {}),
       ...alert,
       android: {

@@ -5,7 +5,7 @@
 
 import type { AppPrismaClient } from '../db';
 import type { FcmConfig } from '../fcm';
-import { isFcmConfigured, sendToDeviceTokens } from '../fcm';
+import { isFcmConfigured, pushImage, sendToDeviceTokens } from '../fcm';
 import { logger } from '../logger';
 
 export type NotificationInput = {
@@ -15,7 +15,23 @@ export type NotificationInput = {
   body: string;
   data?: Record<string, unknown> | null;
   push?: boolean;
+  /** Picture for the push; event pushes default to the event's poster. */
+  image?: string | null;
 };
+
+/** The event's poster (or header image) when it's a usable https URL. */
+export async function eventPoster(prisma: any, eventId: unknown): Promise<string | undefined> {
+  if (typeof eventId !== 'string' || !eventId) return undefined;
+  try {
+    const event = await prisma.event.findUnique({
+      where: { id: eventId },
+      select: { posterUrl: true, eventHeaderImage: true },
+    });
+    return pushImage(event?.posterUrl) ?? pushImage(event?.eventHeaderImage);
+  } catch {
+    return undefined;
+  }
+}
 
 // ── pushToUser ────────────────────────────────────────────────
 
@@ -50,7 +66,11 @@ async function pushToUsers(
     const result = await sendToDeviceTokens(
       fcmCfg,
       tokens,
-      { title: input.title, body: input.body },
+      {
+        title: input.title,
+        body: input.body,
+        image: pushImage(input.image) ?? await eventPoster(prisma, input.data?.eventId),
+      },
       strData,
     );
     if (result.failureCount > 0) {

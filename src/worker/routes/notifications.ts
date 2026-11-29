@@ -6,7 +6,9 @@ import { generateRequestId, jsonError } from '../utils/response';
 import { logger } from '../logger';
 import {
   ALL_USERS_TOPIC,
+  ZYNVO_PUSH_LOGO,
   isFcmConfigured,
+  pushImage,
   subscribeTokenToTopic,
   unsubscribeTokenFromTopic,
   sendToDeviceTokens,
@@ -221,7 +223,11 @@ router.post('/broadcast', authMiddleware, adminAuthMiddleware, async (c) => {
       const data = { ...parsed.data.data, type: 'broadcast' };
       const payload = Object.fromEntries(Object.entries(data).filter(([, value]) => value != null)
         .map(([key, value]) => [key, typeof value === 'string' ? value : JSON.stringify(value)]));
-      c.executionCtx.waitUntil(sendToTopic(fcmCfg, ALL_USERS_TOPIC, { title: parsed.data.title, body: parsed.data.body }, payload)
+      c.executionCtx.waitUntil(sendToTopic(fcmCfg, ALL_USERS_TOPIC, {
+        title: parsed.data.title,
+        body: parsed.data.body,
+        image: pushImage(parsed.data.imageUrl) ?? ZYNVO_PUSH_LOGO,
+      }, payload)
         .catch((error) => logger.warn(`[${requestId}] Broadcast push failed`, { error: String(error) })));
     }
     return c.json(result, 200);
