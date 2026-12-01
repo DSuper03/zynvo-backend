@@ -8,6 +8,7 @@ datasource db {
 }
 
 model User {
+  eventCoHosts EventCoHost[]
   kolkataAlertSubscription KolkataAlertSubscriber?
   id            String         @id @default(cuid())
   email         String         @unique
@@ -195,6 +196,7 @@ model speakers {
 }
 
 model event {
+  coHosts EventCoHost[]
   id                   String              @id @default(uuid())
   EventName            String              @unique
   clubId               String
@@ -737,4 +739,14 @@ model KolkataAlertSubscriber {
   area   String?
   userId String @id
   user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model EventCoHost {
+  eventId String
+  userId String
+  event event @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([eventId, userId])
+  @@index([userId])
 }

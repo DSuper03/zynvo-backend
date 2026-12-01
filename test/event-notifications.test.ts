@@ -184,6 +184,78 @@ describe('event lifecycle notifications', () => {
   });
 
 
+
+  it('limits co-host permissions to the assigned event queue', async () => {
+    const prisma = approvalPrisma(['guest']);
+    prisma.user.findUnique.mockResolvedValue({ email: 'cohost@x.test' });
+    prisma.event.findUnique.mockImplementation(async ({ where }) => ({
+      id: where.id, clubId: 'club', EventName: 'Event', applicationStatus: 'open',
+      coHosts: where.id === 'e1' ? [{ userId: 'organizer' }] : [],
+    }));
+    const { app, ctx, tasks } = setup(prisma);
+    const role = await app.request('/event/e1/organizer', {}, env, ctx);
+    expect(await role.json()).toMatchObject({ role: 'cohost', coHosts: [] });
+    expect((await app.request('/eventQueue/e2/approve', put({ userId: 'guest', accepted: true }), env, ctx)).status).toBe(403);
+    expect((await app.request('/event/e1/cancel', post({}), env, ctx)).status).toBe(403);
+    expect((await app.request('/event/e1/cohosts', put({ email: 'other@x.test' }), env, ctx)).status).toBe(403);
+    expect((await app.request('/eventQueue/e1/approve', put({ userId: 'guest', accepted: true }), env, ctx)).status).toBe(200);
+    await Promise.all(tasks);
+  });
+
+  it('copies event setup into a new closed registration without notifying guests', async () => {
+    const original = {
+      clubId: 'club', EventName: 'Design Meetup', description: 'Join us', tags: ['design'],
+      paymentScreenshotUrl: 'private', isPaid: true, qrCodeUrl: 'old-qr', whatsappLink: 'old-invite',
+      customQuestions: [{ id: 'old-question', label: 'College?', type: 'text', options: [], required: true, sortOrder: 1 }],
+    };
+    const prisma = {
+      user: { findUnique: vi.fn().mockResolvedValue({ email: 'founder@x.test' }) },
+      clubs: { findUnique: vi.fn().mockResolvedValue({ founderEmail: 'founder@x.test' }) },
+      event: { findUnique: vi.fn().mockResolvedValue(original), create: vi.fn().mockResolvedValue({ id: 'copy' }) },
+    };
+    const { app, ctx, tasks } = setup(prisma);
+    const response = await app.request('/event/e1/clone', post({ name: 'New Meetup', start: '2099-02-01', end: '2099-02-02' }), env, ctx);
+    expect(response.status).toBe(201);
+    expect(await response.json()).toEqual({ id: 'copy' });
+    const data = prisma.event.create.mock.calls[0][0].data;
+    expect(data).toMatchObject({ EventName: 'New Meetup', description: 'Join us', applicationStatus: 'closed', startDate: '2099-02-01' });
+    expect(data.customQuestions.create).toEqual([{ label: 'College?', type: 'text', options: [], required: true, sortOrder: 1 }]);
+    for (const field of ['attendees', 'coHosts', 'whatsappLink', 'qrCodeUrl', 'isPaid']) expect(data).not.toHaveProperty(field);
+    expect(tasks).toHaveLength(0);
+  });
+
+  it('cancels without deleting the event, notifies guests once, and disables check-in', async () => {
+    const event = { id: 'e1', EventName: 'Meetup', clubId: 'club', applicationStatus: 'open' };
+    const prisma = {
+      user: { findUnique: vi.fn().mockResolvedValue({ email: 'founder@x.test' }) },
+      clubs: { findUnique: vi.fn().mockResolvedValue({ founderEmail: 'founder@x.test' }) },
+      event: {
+        findUnique: vi.fn().mockResolvedValue(event),
+        update: vi.fn().mockImplementation(({ data }) => { Object.assign(event, data); return Promise.resolve(event); }),
+      },
+      userEvents: {
+        findMany: vi.fn().mockResolvedValue([{ userId: 'guest' }]),
+        findFirst: vi.fn().mockResolvedValue({ approvalStatus: 'approved', event }),
+        update: vi.fn(),
+      },
+    };
+    const { app, ctx, tasks } = setup(prisma);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect((await app.request('/event/e1/cancel', post({}), env, ctx)).status).toBe(200);
+    }
+    await Promise.all(tasks);
+    expect(event.applicationStatus).toBe('cancelled');
+    expect(prisma.event.update).toHaveBeenCalledTimes(1);
+    expect(notification.sendToMany).toHaveBeenCalledExactlyOnceWith(prisma, expect.anything(), expect.objectContaining({
+      userIds: ['guest'], type: 'event_cancelled', push: true,
+    }));
+    expect((await app.request('/event/e1/registration-state', put({ open: true }), env, ctx)).status).toBe(409);
+    expect((await app.request('/eventQueue/e1/approve', put({ userId: 'guest', accepted: true }), env, ctx)).status).toBe(409);
+    expect((await app.request('/e1/check-in', post({ passId: 'Z12345' }), env, ctx)).status).toBe(409);
+    expect(prisma.userEvents.update).not.toHaveBeenCalled();
+  });
+
+
   it('notifies attendees of meaningful changes but not a description edit', async () => {
     const original = { startDate: '2026-12-01', endDate: '2026-12-02', Venue: 'Hall', EventMode: 'offline', coreTeamOnly: false, collegeStudentsOnly: false, acceptanceBased: false };
     const prisma = { event: { findUnique: vi.fn().mockResolvedValue(original), update: vi.fn().mockImplementation(async ({ data }) => ({ ...original, ...data, EventName: 'Event' })) }, userEvents: { findMany: vi.fn().mockResolvedValue([{ userId: 'a' }, { userId: 'a' }, { userId: 'b' }]) } };

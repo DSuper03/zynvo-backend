@@ -36,7 +36,7 @@ async function notifyOrganisersOfRegistration(
   try {
     const event = await prisma.event.findUnique({
       where: { id: input.eventId },
-      select: { EventName: true, clubId: true, createdById: true },
+      select: { EventName: true, clubId: true, createdById: true, coHosts: { select: { userId: true } } },
     });
     if (!event) return;
     const [club, attendee] = await Promise.all([
@@ -61,6 +61,7 @@ async function notifyOrganisersOfRegistration(
       : [];
     const ids = new Set<string>(managers.map((m: any) => m.id));
     if (event.createdById) ids.add(event.createdById);
+    for (const coHost of event.coHosts ?? []) ids.add(coHost.userId);
     ids.delete(input.attendeeId); // an organiser registering for their own event
     if (ids.size === 0) return;
 
@@ -107,7 +108,7 @@ const EventSchema = z.object({
 const eventSelectBase = {
   id: true, EventName: true, description: true, tagline: true, EventMode: true,
   EventType: true, EventUrl: true, Venue: true, TeamSize: true, clubName: true,
-  clubId: true, prizes: true, startDate: true, endDate: true,
+  clubId: true, prizes: true, startDate: true, endDate: true, applicationStatus: true,
   applicationStartDate: true, applicationEndDate: true, university: true,
   collegeStudentsOnly: true, contactEmail: true, contactPhone: true,
   participationFee: true, posterUrl: true, createdAt: true,
@@ -415,19 +416,149 @@ async function isEventClubCoreMember(prisma: any, clubId: string, userId: string
 const managesEventClub = async (prisma: any, eventId: string, userId: string) => {
   const [user, event] = await Promise.all([
     prisma.user.findUnique({ where: { id: userId }, select: { email: true } }),
-    prisma.event.findUnique({ where: { id: eventId }, select: { clubId: true, EventName: true } }),
+    prisma.event.findUnique({ where: { id: eventId }, select: {
+      clubId: true, EventName: true, applicationStatus: true,
+      coHosts: { where: { userId }, select: { userId: true }, take: 1 },
+    } }),
   ]);
-  if (!user || !event) return { user, event, allowed: false };
+  if (!user || !event) return { user, event, allowed: false, manager: false };
   const club = await prisma.clubs.findUnique({
     where: { id: event.clubId },
     select: { founderEmail: true, coremember1: true, coremember2: true, coremember3: true },
   });
-  const allowed = !!club && [club.founderEmail, club.coremember1, club.coremember2, club.coremember3]
-    .some((e: string | null) => e === user.email);
-  return { user, event, allowed };
+  const email = user.email?.trim().toLowerCase();
+  const manager = Boolean(email && club && [club.founderEmail, club.coremember1, club.coremember2, club.coremember3]
+    .some((member: string | null) => member?.trim().toLowerCase() === email));
+  return { user, event, manager, allowed: manager || Boolean(event.coHosts?.length) };
 };
 
-// ── POST /checkEventDates ─────────────────────────────────────
+router.get('/event/:id/organizer', authMiddleware, async (c) => {
+  const eventId = c.req.param('id');
+  const prisma = c.get('prisma');
+  const { event, manager, allowed } = await managesEventClub(prisma, eventId, c.get('userId'));
+  if (!event) return c.json({ msg: 'Event not found' }, 404);
+  if (!allowed) return c.json({ role: null });
+  const coHosts = manager ? await prisma.eventCoHost.findMany({
+    where: { eventId }, orderBy: { userId: 'asc' },
+    select: { userId: true, user: { select: { name: true, email: true } } },
+  }) : [];
+  return c.json({ role: manager ? 'manager' : 'cohost', coHosts, status: event.applicationStatus });
+});
+
+router.put('/event/:id/cohosts', authMiddleware, async (c) => {
+  const eventId = c.req.param('id');
+  const input = z.object({ email: z.string().trim().email().max(254) }).safeParse(await readJson(c));
+  if (!input.success) return c.json({ msg: 'Enter a valid email for an existing Zynvo account' }, 400);
+  const prisma = c.get('prisma');
+  const { event, manager } = await managesEventClub(prisma, eventId, c.get('userId'));
+  if (!event) return c.json({ msg: 'Event not found' }, 404);
+  if (!manager) return c.json({ msg: 'Only club organizers can assign co-hosts' }, 403);
+  const target = await prisma.user.findFirst({
+    where: { email: { equals: input.data.email, mode: 'insensitive' }, isVerified: true },
+    select: { id: true },
+  });
+  if (!target) return c.json({ msg: 'No verified Zynvo account found for that email' }, 404);
+  const targetAccess = await managesEventClub(prisma, eventId, target.id);
+  if (targetAccess.manager) return c.json({ msg: 'This person already manages the event' }, 409);
+  await prisma.eventCoHost.upsert({
+    where: { eventId_userId: { eventId, userId: target.id } },
+    create: { eventId, userId: target.id }, update: {},
+  });
+  return c.json({ msg: 'Co-host added' });
+});
+
+router.delete('/event/:id/cohosts/:userId', authMiddleware, async (c) => {
+  const eventId = c.req.param('id');
+  const prisma = c.get('prisma');
+  const { event, manager } = await managesEventClub(prisma, eventId, c.get('userId'));
+  if (!event) return c.json({ msg: 'Event not found' }, 404);
+  if (!manager) return c.json({ msg: 'Only club organizers can remove co-hosts' }, 403);
+  await prisma.eventCoHost.deleteMany({ where: { eventId, userId: c.req.param('userId') } });
+  return c.json({ msg: 'Co-host removed' });
+});
+
+function validEventDay(day: string) {
+  const time = Date.parse(day + 'T00:00:00Z');
+  return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === day;
+}
+
+router.post('/event/:id/clone', authMiddleware, async (c) => {
+  const eventId = c.req.param('id');
+  const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine(validEventDay);
+  const input = z.object({ name: z.string().trim().min(1).max(180), start: day, end: day }).safeParse(await readJson(c));
+  if (!input.success) return c.json({ msg: 'Enter a title and valid start and end dates (YYYY-MM-DD)' }, 400);
+  const { name, start, end } = input.data;
+  if (start > end || eventTime(start, true)! < Date.now()) return c.json({ msg: 'Choose an upcoming date range' }, 400);
+  const prisma = c.get('prisma');
+  const { event, manager } = await managesEventClub(prisma, eventId, c.get('userId'));
+  if (!event) return c.json({ msg: 'Event not found' }, 404);
+  if (!manager) return c.json({ msg: 'Only club organizers can copy an event' }, 403);
+  const source = await prisma.event.findUnique({
+    where: { id: eventId }, include: { customQuestions: true },
+  });
+  if (!source) return c.json({ msg: 'Event not found' }, 404);
+  try {
+    const copy = await prisma.event.create({
+      data: {
+        EventName: name, createdById: c.get('userId'), clubId: source.clubId, clubName: source.clubName,
+        description: source.description, tagline: source.tagline, EventMode: source.EventMode, EventType: source.EventType,
+        Venue: source.Venue, TeamSize: source.TeamSize, posterUrl: source.posterUrl, eventHeaderImage: source.eventHeaderImage,
+        prizes: source.prizes, university: source.university, contactEmail: source.contactEmail, contactPhone: source.contactPhone,
+        collegeStudentsOnly: source.collegeStudentsOnly, coreTeamOnly: source.coreTeamOnly,
+        maxParticipants: source.maxParticipants, acceptanceBased: source.acceptanceBased, tags: source.tags,
+        startDate: start, endDate: end, applicationStatus: 'closed',
+        customQuestions: { create: source.customQuestions.map(({ label, type, options, required, sortOrder }) => ({ label, type, options, required, sortOrder })) },
+      },
+      select: { id: true },
+    });
+    return c.json(copy, 201);
+  } catch (error) {
+    if ((error as { code?: string }).code === 'P2002') return c.json({ msg: 'An event already uses that title' }, 409);
+    throw error;
+  }
+});
+
+router.put('/event/:id/registration-state', authMiddleware, async (c) => {
+  const eventId = c.req.param('id');
+  const input = z.object({ open: z.boolean() }).safeParse(await readJson(c));
+  if (!input.success) return c.json({ msg: 'Choose whether to open registration' }, 400);
+  const prisma = c.get('prisma');
+  const { event, manager } = await managesEventClub(prisma, eventId, c.get('userId'));
+  if (!event) return c.json({ msg: 'Event not found' }, 404);
+  if (!manager) return c.json({ msg: 'Only club organizers can change registration' }, 403);
+  const result = await prisma.$transaction(async (tx) => {
+    const current = await lockEventRegistration(tx, eventId);
+    if (!current || current.applicationStatus === 'cancelled' || eventHasEnded(current)) return null;
+    const applicationStatus = input.data.open ? 'open' : 'closed';
+    await tx.event.update({ where: { id: eventId }, data: { applicationStatus } });
+    return applicationStatus;
+  });
+  return result ? c.json({ status: result }) : c.json({ msg: 'Registration cannot be changed for this event' }, 409);
+});
+
+router.post('/event/:id/cancel', authMiddleware, async (c) => {
+  const eventId = c.req.param('id');
+  const prisma = c.get('prisma');
+  const { event, manager } = await managesEventClub(prisma, eventId, c.get('userId'));
+  if (!event) return c.json({ msg: 'Event not found' }, 404);
+  if (!manager) return c.json({ msg: 'Only club organizers can cancel an event' }, 403);
+  const cancellation = await prisma.$transaction(async (tx) => {
+    const current = await lockEventRegistration(tx, eventId);
+    if (!current || eventHasEnded(current)) return null;
+    if (current.applicationStatus === 'cancelled') return { name: current.EventName, userIds: [] };
+    await tx.event.update({ where: { id: eventId }, data: { applicationStatus: 'cancelled' } });
+    const registrations = await tx.userEvents.findMany({
+      where: { eventId, approvalStatus: { in: ['approved', 'pending', 'waitlisted'] } }, select: { userId: true },
+    });
+    return { name: current.EventName, userIds: registrations.map(row => row.userId) };
+  });
+  if (!cancellation) return c.json({ msg: 'This event cannot be cancelled' }, 409);
+  if (cancellation.userIds.length) {
+    c.executionCtx.waitUntil(notifyEventCancelled(prisma, getFcmCfg(c), { id: eventId, ...cancellation }));
+  }
+  return c.json({ status: 'cancelled' });
+});
+
 
 router.post('/checkEventDates', async (c) => {
   const requestId = generateRequestId();
@@ -617,7 +748,7 @@ function eventHasEnded(event: { endDate: string | null }) {
   return end !== null && end < Date.now();
 }
 
-type SeatEvent = Pick<Prisma.eventGetPayload<Record<string, never>>, 'id' | 'EventName' | 'maxParticipants' | 'endDate' | 'isPaid' | 'acceptanceBased' | 'autoApproveSameCollege' | 'university'>;
+type SeatEvent = Pick<Prisma.eventGetPayload<Record<string, never>>, 'id' | 'EventName' | 'maxParticipants' | 'endDate' | 'isPaid' | 'acceptanceBased' | 'autoApproveSameCollege' | 'university' | 'applicationStatus'>;
 
 function autoApproves(event: SeatEvent, college: string | null | undefined) {
   return event.acceptanceBased && !event.isPaid && event.autoApproveSameCollege
@@ -636,7 +767,7 @@ async function seatsAvailable(tx: Prisma.TransactionClient, event: SeatEvent) {
 type Promotion = { userId: string; approved: boolean; autoApproved: boolean; eventName: string };
 
 async function promoteWaitlist(tx: Prisma.TransactionClient, event: SeatEvent): Promise<Promotion[]> {
-  if (event.isPaid || eventHasEnded(event)) return [];
+  if (event.isPaid || event.applicationStatus === 'cancelled' || eventHasEnded(event)) return [];
   const available = await seatsAvailable(tx, event);
   if (!available) return [];
   const next: { userId: string; user: { collegeName: string } }[] = await tx.userEvents.findMany({
@@ -820,7 +951,7 @@ router.get('/ver-event', async (c) => {
   if (!id.startsWith('Z')) return c.json({ status: 'invalid' }, 400);
   const prisma = c.get('prisma');
   try {
-    const found = await prisma.userEvents.findFirst({ where: { uniquePassId: id }, select: { uniquePassId: true } });
+    const found = await prisma.userEvents.findFirst({ where: { uniquePassId: id, event: { applicationStatus: { not: 'cancelled' } } }, select: { uniquePassId: true } });
     return found ? c.json({ status: 'registered' }, 200) : c.json({ status: 'unregistered' }, 404);
   } catch (err: any) {
     return jsonError(c, requestId, 'internal server error', 500, err);
@@ -841,7 +972,7 @@ router.get('/event-details', async (c) => {
         event: {
           select: {
             EventName: true, clubName: true, club: { select: { collegeName: true } },
-            startDate: true, Venue: true, posterUrl: true,
+            startDate: true, Venue: true, posterUrl: true, applicationStatus: true,
           },
         },
         user: { select: { profileAvatar: true } },
@@ -857,10 +988,10 @@ router.get('/event-details', async (c) => {
         collegeName: found.event.club.collegeName,
         startDate: found.event.startDate,
         profilePic: found.user.profileAvatar,
-        approvalStatus: found.approvalStatus,
+        approvalStatus: found.event.applicationStatus === 'cancelled' ? 'cancelled' : found.approvalStatus,
         paymentStatus: found.paymentStatus,
         // Same rule as checkInPass: only a pass the scanner would accept is valid.
-        ticketValid: found.approvalStatus === 'approved'
+        ticketValid: found.event.applicationStatus !== 'cancelled' && found.approvalStatus === 'approved'
           && !['PENDING', 'REJECTED'].includes(String(found.paymentStatus).toUpperCase()),
         venue: found.event.Venue,
         posterUrl: found.event.posterUrl,
@@ -942,7 +1073,7 @@ router.post('/announcement/:eventId', authMiddleware, specificClubHeadAuthMiddle
     const data = await prisma.eventAnnouncement.create({ data: { Title, Description, eventId } });
     const event = await prisma.event.findUnique({
       where: { id: eventId },
-      select: { EventName: true, attendees: { select: { userId: true } } },
+      select: { EventName: true, applicationStatus: true, attendees: { select: { userId: true } } },
     });
     if (event) {
       c.executionCtx.waitUntil(notifyEventAnnouncement(prisma, getFcmCfg(c), {
@@ -1226,7 +1357,7 @@ router.delete('/event/:id', authMiddleware, specificClubHeadAuthMiddleware, asyn
   try {
     const existing = await prisma.event.findUnique({
       where: { id: eventId },
-      select: { EventName: true, attendees: { select: { userId: true } } },
+      select: { EventName: true, applicationStatus: true, attendees: { select: { userId: true } } },
     });
     await prisma.$transaction([
       prisma.registrationAnswer.deleteMany({ where: { eventId } }),
@@ -1242,7 +1373,7 @@ router.delete('/event/:id', authMiddleware, specificClubHeadAuthMiddleware, asyn
       prisma.scheduleDay.deleteMany({ where: { eventId } }),
       prisma.event.delete({ where: { id: eventId } }),
     ]);
-    if (existing) {
+    if (existing && existing.applicationStatus !== 'cancelled') {
       c.executionCtx.waitUntil(notifyEventCancelled(prisma, getFcmCfg(c), {
         id: eventId,
         name: existing.EventName,
@@ -1318,6 +1449,7 @@ router.put('/eventQueue/:eventId/approve', authMiddleware, async (c) => {
   const result = await prisma.$transaction(async (tx) => {
     const currentEvent = await lockEventRegistration(tx, eventId);
     if (!currentEvent) return null;
+    if (currentEvent.applicationStatus === 'cancelled') return { cancelled: true } as const;
     const pending = await tx.userEvents.findMany({
       where: { eventId, userId: { in: ids }, approvalStatus: 'pending' },
       orderBy: [{ joinedAt: 'asc' }, { userId: 'asc' }],
@@ -1341,6 +1473,7 @@ router.put('/eventQueue/:eventId/approve', authMiddleware, async (c) => {
     return { updatedUserIds, promotions, capacityBlocked: pending.length > updatedUserIds.length };
   });
   if (!result) return c.json({ msg: 'Event not found' }, 404);
+  if ('cancelled' in result && result.cancelled) return c.json({ msg: 'This event was cancelled' }, 409);
   if (!result.updatedUserIds.length && userId) {
     return result.capacityBlocked
       ? c.json({ msg: 'No seats available, or the event has ended' }, 409)
@@ -1365,7 +1498,7 @@ router.put('/eventQueue/:eventId/approve', authMiddleware, async (c) => {
 router.get('/eventQueue/:eventId/insights', authMiddleware, async (c) => {
   const eventId = c.req.param('eventId');
   const prisma = c.get('prisma');
-  const { event, allowed } = await managesEventClub(prisma, eventId, c.get('userId'));
+  const { event, allowed, manager } = await managesEventClub(prisma, eventId, c.get('userId'));
   if (!event) return c.json({ msg: 'Event not found' }, 404);
   if (!allowed) return c.json({ msg: 'Only event organizers can view insights' }, 403);
   const [settings, statuses, checkedIn, ratings, autoApprovedCount, autoApproved] = await Promise.all([
@@ -1387,7 +1520,7 @@ router.get('/eventQueue/:eventId/insights', authMiddleware, async (c) => {
     : null;
   const approved = counts.approved ?? 0;
   return c.json({
-    settings, counts, checkedIn, autoApprovedCount, autoApproved, ratingCount, ratingAverage,
+    settings: { ...settings, canEdit: manager && event.applicationStatus !== 'cancelled' }, counts, checkedIn, autoApprovedCount, autoApproved, ratingCount, ratingAverage,
     showUpRate: approved ? checkedIn / approved : null,
     ratingDistribution: ratings.map((row) => ({ rating: row.eventRating, count: row._count._all })),
   });
@@ -1398,12 +1531,12 @@ router.put('/eventQueue/:eventId/settings', authMiddleware, async (c) => {
   const parsed = z.object({ autoApproveSameCollege: z.boolean() }).safeParse(await readJson(c));
   if (!parsed.success) return c.json({ msg: 'Choose whether same-college auto-approval is enabled' }, 400);
   const prisma = c.get('prisma');
-  const { event, allowed } = await managesEventClub(prisma, eventId, c.get('userId'));
+  const { event, manager } = await managesEventClub(prisma, eventId, c.get('userId'));
   if (!event) return c.json({ msg: 'Event not found' }, 404);
-  if (!allowed) return c.json({ msg: 'Only event organizers can change approval settings' }, 403);
+  if (!manager) return c.json({ msg: 'Only event organizers can change approval settings' }, 403);
   const result = await prisma.$transaction(async (tx) => {
     const current = await lockEventRegistration(tx, eventId);
-    if (!current) return null;
+    if (!current || current.applicationStatus === 'cancelled') return null;
     if (parsed.data.autoApproveSameCollege && (!current.acceptanceBased || current.isPaid || isPlaceholderCollege(current.university))) return null;
     return tx.event.update({ where: { id: eventId }, data: parsed.data, select: { autoApproveSameCollege: true } });
   });
@@ -1415,7 +1548,7 @@ router.get('/my-upcoming-reminders', authMiddleware, async (c) => {
   const now = Date.now();
   const from = new Date(now - 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
   const registrations = await prisma.userEvents.findMany({
-    where: { userId: c.get('userId'), approvalStatus: 'approved', paymentStatus: 'CONFIRMED', event: { startDate: { gte: from } } },
+    where: { userId: c.get('userId'), approvalStatus: 'approved', paymentStatus: 'CONFIRMED', event: { startDate: { gte: from }, applicationStatus: { not: 'cancelled' } } },
     orderBy: { event: { startDate: 'asc' } }, take: 100,
     select: { event: { select: { id: true, EventName: true, startDate: true, Venue: true } } },
   });
@@ -1433,9 +1566,9 @@ router.get('/event/:id/feedback', authMiddleware, async (c) => {
   const eventId = c.req.param('id');
   const registration = await prisma.userEvents.findUnique({
     where: { userId_eventId: { userId: c.get('userId'), eventId } },
-    select: { approvalStatus: true, eventRating: true, event: { select: { endDate: true } } },
+    select: { approvalStatus: true, eventRating: true, event: { select: { endDate: true, applicationStatus: true } } },
   });
-  const eligible = Boolean(registration?.approvalStatus === 'approved' && eventHasEnded(registration.event));
+  const eligible = Boolean(registration?.approvalStatus === 'approved' && registration.event.applicationStatus !== 'cancelled' && eventHasEnded(registration.event));
   return c.json({ eligible, rating: eligible ? registration?.eventRating ?? null : null });
 });
 
@@ -1444,8 +1577,8 @@ router.put('/event/:id/feedback', authMiddleware, async (c) => {
   if (!parsed.success) return c.json({ msg: 'Choose a rating from 1 to 10' }, 400);
   const eventId = c.req.param('id');
   const prisma = c.get('prisma');
-  const event = await prisma.event.findUnique({ where: { id: eventId }, select: { endDate: true } });
-  if (!event || !eventHasEnded(event)) return c.json({ msg: 'Feedback opens after the event' }, 409);
+  const event = await prisma.event.findUnique({ where: { id: eventId }, select: { endDate: true, applicationStatus: true } });
+  if (!event || event.applicationStatus === 'cancelled' || !eventHasEnded(event)) return c.json({ msg: 'Feedback opens after the event' }, 409);
   const result = await prisma.userEvents.updateMany({
     where: { userId: c.get('userId'), eventId, approvalStatus: 'approved' },
     data: { eventRating: parsed.data.rating },
@@ -1660,9 +1793,9 @@ router.get('/participants/:eventId', authMiddleware, adminCoreAuthMiddleware, as
 // members and the event's creator.
 
 const canManageSchedule = async (prisma: any, eventId: string, userId: string) => {
-  const { event, allowed } = await managesEventClub(prisma, eventId, userId);
+  const { event, manager } = await managesEventClub(prisma, eventId, userId);
   if (!event) return { status: 404 as const, msg: 'Event not found' };
-  if (allowed) return null;
+  if (manager) return null;
   const creator = await prisma.event.findUnique({ where: { id: eventId }, select: { createdById: true } });
   if (creator?.createdById === userId) return null;
   return { status: 403 as const, msg: 'Access denied. Only club heads, core members, or event creators can manage this event.' };
@@ -1808,10 +1941,12 @@ async function checkInPass(prisma: any, eventId: string, passId: string, byUserI
     where: { eventId, uniquePassId: passId },
     select: {
       userId: true, checkedInAt: true, approvalStatus: true, paymentStatus: true,
+      event: { select: { applicationStatus: true } },
       user: { select: { id: true, name: true, profileAvatar: true, collegeName: true } },
     },
   });
   if (!reg) return { httpStatus: 404, body: { status: 'invalid', msg: 'This pass is not for this event.' } };
+  if (reg.event?.applicationStatus === 'cancelled') return { httpStatus: 409, body: { status: 'not_approved', msg: 'This event was cancelled.' } };
   if (reg.approvalStatus !== 'approved') {
     return { httpStatus: 409, body: { status: 'not_approved', msg: 'This registration has not been approved.', attendee: reg.user } };
   }
@@ -1867,7 +2002,7 @@ router.get('/:eventId/check-in/roster', authMiddleware, async (c) => {
     const denied = await canManageSchedule(prisma, eventId, c.get('userId'));
     if (denied) return c.json({ msg: denied.msg }, denied.status);
     const rows = await prisma.userEvents.findMany({
-      where: { eventId },
+      where: { eventId, event: { applicationStatus: { not: 'cancelled' } } },
       take: 10000,
       select: {
         uniquePassId: true, approvalStatus: true, paymentStatus: true, checkedInAt: true,
