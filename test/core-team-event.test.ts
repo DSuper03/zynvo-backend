@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
 
+vi.mock('../src/worker/utils/notification', () => ({ createNotification: vi.fn(), sendToMany: vi.fn() }));
+
 vi.mock('../src/worker/middleware/auth', () => ({
   authMiddleware: async (_c: unknown, next: () => Promise<void>) => next(),
   clubHeadAuthMiddleware: async (_c: unknown, next: () => Promise<void>) => next(),
@@ -19,13 +21,15 @@ describe('core-team-only registration', () => {
       ['other@example.com', false, 200],
     ] as const) {
       it(`${path} permits ${email} when restricted=${restricted} as expected`, async () => {
-        const create = vi.fn().mockResolvedValue({ uniquePassId: 'pass', paymentStatus: 'CONFIRMED' });
+        const create = vi.fn().mockResolvedValue({ uniquePassId: 'pass', paymentStatus: 'CONFIRMED', approvalStatus: 'approved' });
         const prisma = {
           event: { findUnique: vi.fn().mockResolvedValue({ id: 'event-1', clubId: 'club-1', coreTeamOnly: restricted, maxParticipants: null, collegeStudentsOnly: false, isPaid: false, acceptanceBased: false, applicationStatus: 'open', applicationEndDate: '', university: 'College', customQuestions: [], _count: { attendees: 0 } }) },
-          user: { findUnique: vi.fn().mockResolvedValue({ email }) },
+          user: { findUnique: vi.fn().mockResolvedValue({ email }), findMany: vi.fn().mockResolvedValue([]) },
+          follow: { findMany: vi.fn().mockResolvedValue([]) },
           clubs: { findUnique: vi.fn().mockResolvedValue({ founderEmail: 'founder@example.com', coremember1: 'core@example.com', coremember2: null, coremember3: null }) },
-          userEvents: { findUnique: vi.fn().mockResolvedValue(null), create },
-          $transaction: vi.fn(async (fn) => fn({ userEvents: { create } })),
+          userEvents: { findUnique: vi.fn().mockResolvedValue(null), findMany: vi.fn().mockResolvedValue([]), create },
+          $queryRaw: vi.fn().mockResolvedValue([]),
+          $transaction: vi.fn(async (fn) => fn(prisma)),
         };
         const app = new Hono();
         app.use('*', async (c, next) => { c.set('prisma' as never, prisma as never); c.set('userId' as never, 'user-1' as never); await next(); });
