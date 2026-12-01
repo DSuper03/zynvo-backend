@@ -1,5 +1,8 @@
+import type { Prisma } from '@prisma/client';
 import { Hono } from 'hono';
+import type { Context } from 'hono';
 import { z } from 'zod';
+import type { AppPrismaClient } from '../db';
 import type { HonoEnv } from '../types';
 import { authMiddleware, clubHeadAuthMiddleware, adminCoreAuthMiddleware, specificClubHeadAuthMiddleware, optionalUserId } from '../middleware/auth';
 import { generateRequestId, jsonError } from '../utils/response';
@@ -7,9 +10,9 @@ import { cached } from '../cache';
 import { withRetry } from '../utils/retry';
 import { countTags, normalizeTag, parseTags } from '../eventTags';
 import { logger } from '../logger';
-import { sameCollege, isPlaceholderCollege } from '../utils/college';
+import { collegeKey, sameCollege, isPlaceholderCollege } from '../utils/college';
 import { createNotification, sendToMany } from '../utils/notification';
-import { notifyCheckedIn, notifyUsersOfPublicEvent, notifyCoreTeamOfEvent, notifyEventAnnouncement, notifyEventCancelled, notifyEventChanges, notifyEventDecision, notifyFollowersOfRegistration } from '../utils/event-notifications';
+import { notifyCheckedIn, notifyUsersOfPublicEvent, notifyCoreTeamOfEvent, notifyEventAnnouncement, notifyEventCancelled, notifyEventChanges, notifyFollowersOfRegistration } from '../utils/event-notifications';
 import type { FcmConfig } from '../fcm';
 
 const router = new Hono<HonoEnv>();
@@ -28,7 +31,7 @@ const getFcmCfg = (c: any): FcmConfig => ({
 async function notifyOrganisersOfRegistration(
   prisma: any,
   fcmCfg: FcmConfig,
-  input: { eventId: string; attendeeId: string; needsApproval: boolean; paymentToReview: boolean },
+  input: { eventId: string; attendeeId: string; needsApproval: boolean; paymentToReview: boolean; autoApproved?: boolean },
 ): Promise<void> {
   try {
     const event = await prisma.event.findUnique({
@@ -67,8 +70,8 @@ async function notifyOrganisersOfRegistration(
       userIds: [...ids],
       type: 'event_registration',
       message: {
-        title: input.needsApproval || input.paymentToReview ? `Action needed: ${event.EventName}` : `New registration: ${event.EventName}`,
-        body: `${who} registered${action}.`,
+        title: input.autoApproved ? 'Registration automatically approved' : input.needsApproval || input.paymentToReview ? `Action needed: ${event.EventName}` : `New registration: ${event.EventName}`,
+        body: input.autoApproved ? `${who} was automatically approved by the same-college rule.` : `${who} registered${action}.`,
         // `route` is the app/inbox navigation contract (resolveNotificationRoute).
         data: { eventId: input.eventId, route: `/events/${input.eventId}?tab=manage` },
       },
@@ -109,10 +112,10 @@ const eventSelectBase = {
   collegeStudentsOnly: true, contactEmail: true, contactPhone: true,
   participationFee: true, posterUrl: true, createdAt: true,
   link1: true, link2: true, link3: true, whatsappLink: true,
-  isPaid: true, qrCodeUrl: true, Fees: true, maxParticipants: true, acceptanceBased: true, coreTeamOnly: true, desiredSponsors: true, tags: true,
-  _count: { select: { attendees: true } },
+  isPaid: true, qrCodeUrl: true, Fees: true, maxParticipants: true, acceptanceBased: true, autoApproveSameCollege: true, coreTeamOnly: true, desiredSponsors: true, tags: true,
+  _count: { select: { attendees: { where: { approvalStatus: { in: ['approved', 'pending'] } } } } },
   customQuestions: { orderBy: { sortOrder: 'asc' as const } },
-} as const;
+} satisfies Prisma.eventSelect;
 
 // ── GET /all ──────────────────────────────────────────────────
 
@@ -143,7 +146,7 @@ router.get('/all', async (c) => {
         const ownTake = Math.max(0, Math.min(limit, ownCount - skip));
         const otherSkip = Math.max(0, skip - ownCount);
         const [own, other] = await Promise.all([
-          ownTake ? prisma.event.findMany({ where: ownCollege, take: ownTake, skip, orderBy: { createdAt: 'desc' }, select: { ...eventSelectBase, attendees: { select: { user: { select: { name: true } } } } } }) : Promise.resolve([]),
+          ownTake ? prisma.event.findMany({ where: ownCollege, take: ownTake, skip, orderBy: { createdAt: 'desc' }, select: { ...eventSelectBase, attendees: { where: { approvalStatus: 'approved' }, select: { user: { select: { name: true } } } } } }) : Promise.resolve([]),
           ownTake < limit ? prisma.event.findMany({ where: otherColleges, take: limit - ownTake, skip: otherSkip, orderBy: { createdAt: 'desc' }, select: { ...eventSelectBase, attendees: { select: { user: { select: { name: true } } } } } }) : Promise.resolve([]),
         ]);
         const response = [...own, ...other];
@@ -347,54 +350,9 @@ router.get('/attendees/:id', authMiddleware, adminCoreAuthMiddleware, async (c) 
 // ── POST /register/:id ────────────────────────────────────────
 
 router.post('/register/:id', authMiddleware, async (c) => {
-  const requestId = generateRequestId();
-  const eventId = c.req.param('id');
-  const userId = c.get('userId');
-  let body: any;
-  try { body = await c.req.json(); } catch { body = {}; }
-  const prisma = c.get('prisma');
-  try {
-    const event = await prisma.event.findUnique({
-      where: { id: eventId },
-      select: { id: true, clubId: true, coreTeamOnly: true, maxParticipants: true, collegeStudentsOnly: true, university: true, customQuestions: true },
-    });
-    if (!event) return jsonError(c, requestId, 'Event not found', 404);
-
-    if (event.coreTeamOnly && !(await isEventClubCoreMember(prisma, event.clubId, userId))) {
-      return jsonError(c, requestId, 'This event is restricted to the hosting club’s core team', 403);
-    }
-
-    const existing = await prisma.userEvents.findUnique({ where: { userId_eventId: { userId, eventId } } });
-    if (existing) return jsonError(c, requestId, 'You are already registered', 409);
-
-    if (event.maxParticipants) {
-      const count = await prisma.userEvents.count({ where: { eventId } });
-      if (count >= event.maxParticipants) return jsonError(c, requestId, 'Event is full', 409);
-    }
-
-    const registration = await prisma.userEvents.create({
-      data: { userId, eventId, uniquePassId: `pass-${userId}-${eventId}` },
-      select: { userId: true, eventId: true, uniquePassId: true },
-    });
-
-    // Save custom question answers if provided
-    if (Array.isArray(body.answers) && body.answers.length > 0) {
-      const answersData = body.answers
-        .filter((a: any) => a.questionId && a.answer)
-        .map((a: any) => ({ questionId: a.questionId, userId, eventId, answer: String(a.answer) }));
-      if (answersData.length > 0) {
-        await prisma.registrationAnswer.createMany({ data: answersData, skipDuplicates: true });
-      }
-    }
-
-    return c.json({ msg: 'registered successfully', registration }, 201);
-  } catch (err: any) {
-    if (err.code === 'P2002') return jsonError(c, requestId, 'You are already registered', 409);
-    return jsonError(c, requestId, 'internal server error', 500, err);
-  }
+  const body = await readJson(c);
+  return registerEvent(c, { ...body, eventId: c.req.param('id'), customAnswers: body.customAnswers ?? body.answers }, true);
 });
-
-// ── DELETE /unregister/:id ────────────────────────────────────
 
 router.delete('/unregister/:id', authMiddleware, async (c) => {
   const requestId = generateRequestId();
@@ -402,7 +360,23 @@ router.delete('/unregister/:id', authMiddleware, async (c) => {
   const userId = c.get('userId');
   const prisma = c.get('prisma');
   try {
-    await prisma.userEvents.delete({ where: { userId_eventId: { userId, eventId } } });
+    const promoted = await prisma.$transaction(async (tx) => {
+      const event = await lockEventRegistration(tx, eventId);
+      const registration = await tx.userEvents.findUnique({
+        where: { userId_eventId: { userId, eventId } },
+        select: { approvalStatus: true, checkedInAt: true },
+      });
+      if (!registration) return { error: 'Registration not found', status: 404 } as const;
+      if (!event || registration.checkedInAt || eventHasEnded(event)) {
+        return { error: 'This registration can no longer be withdrawn', status: 409 } as const;
+      }
+      await tx.userEvents.delete({ where: { userId_eventId: { userId, eventId } } });
+      await tx.registrationAnswer.deleteMany({ where: { eventId, userId } });
+      await tx.eventQueue.deleteMany({ where: { eventId, userId } });
+      return event ? promoteWaitlist(tx, event) : [];
+    });
+    if (!Array.isArray(promoted)) return jsonError(c, requestId, promoted.error, promoted.status);
+    deliverPromotions(c, eventId, promoted);
     return c.json({ msg: 'unregistered successfully' }, 200);
   } catch (err: any) {
     if (err.code === 'P2025') return jsonError(c, requestId, 'Registration not found', 404);
@@ -620,147 +594,206 @@ router.get('/search', async (c) => {
 
 // ── POST /registerEvent ───────────────────────────────────────
 
-router.post('/registerEvent', authMiddleware, async (c) => {
+function eventTime(value: string | null, endOfDay = false) {
+  if (!value) return null;
+  const raw = /^\d{4}-\d{2}-\d{2}$/.test(value)
+    ? value + (endOfDay ? 'T23:59:59.999+05:30' : 'T00:00:00+05:30')
+    : value;
+  const time = Date.parse(raw);
+  return Number.isFinite(time) ? time : null;
+}
+
+async function lockEventRegistration(tx: Prisma.TransactionClient, eventId: string) {
+  // Every seat mutation locks the same event row before counting or updating.
+  await tx.$queryRaw`SELECT "id" FROM "event" WHERE "id" = ${eventId} FOR UPDATE`;
+  return tx.event.findUnique({
+    where: { id: eventId },
+    include: { customQuestions: { select: { id: true, label: true, required: true } } },
+  });
+}
+
+function eventHasEnded(event: { endDate: string | null }) {
+  const end = eventTime(event.endDate, true);
+  return end !== null && end < Date.now();
+}
+
+type SeatEvent = Pick<Prisma.eventGetPayload<Record<string, never>>, 'id' | 'EventName' | 'maxParticipants' | 'endDate' | 'isPaid' | 'acceptanceBased' | 'autoApproveSameCollege' | 'university'>;
+
+function autoApproves(event: SeatEvent, college: string | null | undefined) {
+  return event.acceptanceBased && !event.isPaid && event.autoApproveSameCollege
+    && !isPlaceholderCollege(event.university) && !isPlaceholderCollege(college ?? '')
+    && collegeKey(event.university) === collegeKey(college);
+}
+
+async function seatsAvailable(tx: Prisma.TransactionClient, event: SeatEvent) {
+  if (event.maxParticipants == null) return Infinity;
+  const reserved = await tx.userEvents.count({
+    where: { eventId: event.id, approvalStatus: { in: ['approved', 'pending'] } },
+  });
+  return Math.max(0, event.maxParticipants - reserved);
+}
+
+type Promotion = { userId: string; approved: boolean; autoApproved: boolean; eventName: string };
+
+async function promoteWaitlist(tx: Prisma.TransactionClient, event: SeatEvent): Promise<Promotion[]> {
+  if (event.isPaid || eventHasEnded(event)) return [];
+  const available = await seatsAvailable(tx, event);
+  if (!available) return [];
+  const next: { userId: string; user: { collegeName: string } }[] = await tx.userEvents.findMany({
+    where: { eventId: event.id, approvalStatus: 'waitlisted' },
+    orderBy: [{ joinedAt: 'asc' }, { userId: 'asc' }],
+    select: { userId: true, user: { select: { collegeName: true } } },
+    take: Math.min(available, 500),
+  });
+  const groups = { approved: [] as string[], automatic: [] as string[], pending: [] as string[] };
+  const promotions = next.map(({ userId, user }) => {
+    const autoApproved = Boolean(autoApproves(event, user.collegeName));
+    const approved = !event.acceptanceBased || autoApproved;
+    groups[autoApproved ? 'automatic' : approved ? 'approved' : 'pending'].push(userId);
+    return { userId, approved, autoApproved, eventName: event.EventName };
+  });
+  for (const [group, ids] of Object.entries(groups)) {
+    if (!ids.length) continue;
+    await tx.userEvents.updateMany({
+      where: { eventId: event.id, userId: { in: ids }, approvalStatus: 'waitlisted' },
+      data: { approvalStatus: group === 'pending' ? 'pending' : 'approved', approvalSource: group === 'automatic' ? 'same_college' : 'waitlist' },
+    });
+  }
+  if (groups.pending.length) await tx.eventQueue.createMany({
+    data: groups.pending.map((userId) => ({ userId, eventId: event.id })),
+    skipDuplicates: true,
+  });
+  return promotions;
+}
+
+function deliverPromotions(c: Context<HonoEnv>, eventId: string, promotions: Promotion[]) {
+  if (!promotions.length) return;
+  const prisma = c.get('prisma');
+  const cfg = getFcmCfg(c);
+  for (const approved of [true, false]) {
+    const group = promotions.filter((person) => person.approved === approved);
+    if (!group.length) continue;
+    c.executionCtx.waitUntil(sendToMany(prisma as unknown as AppPrismaClient, cfg, {
+      userIds: group.map((person) => person.userId),
+      type: 'waitlist',
+      push: true,
+      message: { title: 'A seat opened up',
+      body: approved ? `You're confirmed for ${group[0].eventName}.` : `Your registration for ${group[0].eventName} is now awaiting organizer approval.`,
+      data: { eventId, route: '/events/' + eventId } },
+    }));
+  }
+  for (const promotion of promotions) {
+    if (promotion.approved && !promotion.autoApproved) continue;
+    c.executionCtx.waitUntil(notifyOrganisersOfRegistration(prisma, cfg, {
+      eventId, attendeeId: promotion.userId, needsApproval: !promotion.approved,
+      paymentToReview: false, autoApproved: promotion.autoApproved,
+    }));
+  }
+}
+
+router.post('/registerEvent', authMiddleware, async (c) => registerEvent(c, await readJson(c)));
+
+async function registerEvent(c: Context<HonoEnv>, body: any, legacy = false) {
   const requestId = generateRequestId();
   const userId = c.get('userId');
-  const { eventId, paymentScreenshotUrl, paymentProofUrl, customAnswers } = await readJson(c);
+  const { eventId, paymentScreenshotUrl, paymentProofUrl, customAnswers } = body;
   const paymentScreenshot = paymentScreenshotUrl ?? paymentProofUrl;
-  if (!eventId) return jsonError(c, requestId, 'Event ID is required', 400);
+  if (typeof eventId !== 'string' || !eventId) return jsonError(c, requestId, 'Event ID is required', 400);
   const prisma = c.get('prisma');
-
   try {
-    const alreadyRegistered = await prisma.userEvents.findUnique({
-      where: { userId_eventId: { userId, eventId } },
-    });
-    if (alreadyRegistered) return jsonError(c, requestId, 'already registered bro', 402);
-
-    const event = await prisma.event.findUnique({
-      where: { id: eventId },
-      select: {
-        isPaid: true, EventName: true, clubId: true, coreTeamOnly: true, collegeStudentsOnly: true, university: true, maxParticipants: true,
-        _count: { select: { attendees: true } },
-        acceptanceBased: true, applicationStatus: true, applicationEndDate: true,
-        customQuestions: { where: { required: true }, select: { id: true, label: true } },
-      },
-    });
-    if (!event) return jsonError(c, requestId, 'Event not found', 404);
-
-    if (event.coreTeamOnly && !(await isEventClubCoreMember(prisma, event.clubId, userId))) {
-      return jsonError(c, requestId, 'This event is restricted to the hosting club’s core team', 403);
-    }
-
-    if (event.applicationStatus && event.applicationStatus.toLowerCase() !== 'open') {
-      return jsonError(c, requestId, 'Registration is closed for this event', 400);
-    }
-    if (event.applicationEndDate) {
-      const deadline = new Date(event.applicationEndDate);
-      if (!Number.isNaN(deadline.getTime()) && deadline.getTime() < Date.now()) {
-        return jsonError(c, requestId, 'Registration is closed for this event', 400);
+    const result = await prisma.$transaction(async (tx) => {
+      const event = await lockEventRegistration(tx, eventId);
+      if (!event) return { error: 'Event not found', status: 404 } as const;
+      if (event.coreTeamOnly && !(await isEventClubCoreMember(tx, event.clubId, userId))) {
+        return { error: 'This event is restricted to the hosting club core team', status: 403 } as const;
       }
-    }
-
-    const answers: any[] = Array.isArray(customAnswers) ? customAnswers : [];
-    if (event.customQuestions.length > 0) {
-      const answeredIds = new Set(
-        answers
-          .filter((a) => a && a.answer !== undefined && a.answer !== null && String(a.answer).trim() !== '')
-          .map((a) => a.questionId),
-      );
-      const missing = event.customQuestions.filter((q) => !answeredIds.has(q.id));
-      if (missing.length > 0) {
-        return jsonError(c, requestId, `Please answer all required questions: ${missing.map((q) => q.label).join(', ')}`, 400);
+      const now = Date.now();
+      const closes = eventTime(event.applicationEndDate, true);
+      const opens = eventTime(event.applicationStartDate);
+      if (eventHasEnded(event) || (event.applicationStatus && event.applicationStatus.toLowerCase() !== 'open')
+        || (closes !== null && now > closes) || (opens !== null && now < opens)) {
+        return { error: 'Registration is closed for this event', status: 400 } as const;
       }
-    }
-
-    if (event.maxParticipants !== null && event.maxParticipants !== undefined && event._count.attendees >= event.maxParticipants) {
-      return jsonError(c, requestId, 'Participation limit reached for this event', 400);
-    }
-
-    if (event.collegeStudentsOnly) {
-      const user = await prisma.user.findUnique({ where: { id: userId }, select: { collegeName: true } });
-      if (!user) return jsonError(c, requestId, 'User not found', 404);
-      if (!sameCollege(event.university, user.collegeName)) {
-        return jsonError(c, requestId, 'This event is restricted to students of the organizer college', 403);
+      const user = await tx.user.findUnique({ where: { id: userId }, select: { collegeName: true } });
+      if (!user) return { error: 'User not found', status: 404 } as const;
+      if (event.collegeStudentsOnly && !sameCollege(event.university, user.collegeName)) {
+        return { error: 'This event is restricted to students of the organizer college', status: 403 } as const;
       }
-    }
-
-    if (event.isPaid && !paymentScreenshot) {
-      return jsonError(c, requestId, 'Payment screenshot is required for paid events', 400);
-    }
-
-    const paymentStatus = event.isPaid ? (paymentScreenshot ? 'CONFIRMED' : 'PENDING') : 'CONFIRMED';
-    const saveAnswers = async () => {
-      if (answers.length === 0) return;
-      await prisma.registrationAnswer.createMany({
-        data: answers.map((ans) => ({ questionId: ans.questionId, userId, eventId, answer: ans.answer })),
-        skipDuplicates: true,
-      });
-    };
-
-    // Acceptance-based events: register as pending and queue for organiser approval.
-    if (event.acceptanceBased) {
-      const response = await prisma.userEvents.create({
-        data: {
-          userId, eventId, uniquePassId: generatePassId(),
-          paymentScreenshotUrl: paymentScreenshot || null, paymentStatus, approvalStatus: 'pending',
-        },
-        select: { uniquePassId: true, paymentStatus: true },
-      });
-      await saveAnswers();
-      await prisma.eventQueue.create({ data: { eventId, userId } });
-      c.executionCtx.waitUntil(notifyOrganisersOfRegistration(prisma, getFcmCfg(c), {
-        eventId, attendeeId: userId, needsApproval: true, paymentToReview: Boolean(event.isPaid && paymentScreenshot),
-      }));
-      return c.json({
-        msg: 'registered successfully , waiting for approval',
-        ForkedUpId: response.uniquePassId,
-        paymentStatus: response.paymentStatus,
-        requiresPaymentVerification: event.isPaid,
-        approvalStatus: 'pending',
-      }, 200);
-    }
-
-    // Re-count inside a transaction so concurrent registrations can't exceed maxParticipants.
-    let response;
-    try {
-      response = await prisma.$transaction(async (tx: any) => {
-        if (event.maxParticipants !== null && event.maxParticipants !== undefined) {
-          const currentCount = await tx.userEvents.count({ where: { eventId } });
-          if (currentCount >= event.maxParticipants) throw new Error('PARTICIPATION_LIMIT_REACHED');
+      const existing = await tx.userEvents.findUnique({ where: { userId_eventId: { userId, eventId } }, select: { userId: true } });
+      if (existing) return { error: 'You are already registered for this event', status: 409 } as const;
+      const questions = new Set<string>(event.customQuestions.map((q: { id: string }) => q.id));
+      const answers = new Map<string, string>();
+      if (Array.isArray(customAnswers)) for (const item of customAnswers) {
+        if (questions.has(item?.questionId) && typeof item.answer === 'string' && item.answer.trim()) {
+          answers.set(item.questionId, item.answer);
         }
-        return tx.userEvents.create({
-          data: { userId, eventId, uniquePassId: generatePassId(), paymentScreenshotUrl: paymentScreenshot || null, paymentStatus },
-          select: { uniquePassId: true, paymentStatus: true },
-        });
-      });
-    } catch (txErr: any) {
-      if (txErr.message === 'PARTICIPATION_LIMIT_REACHED') {
-        return jsonError(c, requestId, 'Participation limit reached for this event', 400);
       }
-      throw txErr;
-    }
-    await saveAnswers();
-    c.executionCtx.waitUntil(notifyOrganisersOfRegistration(prisma, getFcmCfg(c), {
-      eventId, attendeeId: userId, needsApproval: false, paymentToReview: Boolean(event.isPaid && paymentScreenshot),
-    }));
-    c.executionCtx.waitUntil(notifyFollowersOfRegistration(prisma, getFcmCfg(c), { userId, eventId, eventName: event.EventName }));
+      const missing = event.customQuestions.filter((q: { id: string; required: boolean }) => q.required && !answers.has(q.id));
+      if (missing.length) return { error: 'Please answer all required questions: ' + missing.map((q: { label: string }) => q.label).join(', '), status: 400 } as const;
 
+      if (event.isPaid && await seatsAvailable(tx, event) === 0) {
+        return { error: 'Participation limit reached for this event', status: 409 } as const;
+      }
+      if (event.isPaid && (typeof paymentScreenshot !== 'string' || !paymentScreenshot.trim())) {
+        return { error: 'Payment screenshot is required for paid events', status: 400 } as const;
+      }
+      const promotions = await promoteWaitlist(tx, event);
+      const full = await seatsAvailable(tx, event) === 0;
+      const autoApproved = !full && Boolean(autoApproves(event, user.collegeName));
+      const approvalStatus = full ? 'waitlisted' : event.acceptanceBased && !autoApproved ? 'pending' : 'approved';
+      const registration = await tx.userEvents.create({
+        data: {
+          eventId, userId, uniquePassId: generatePassId(),
+          paymentScreenshotUrl: event.isPaid ? paymentScreenshot : null, paymentStatus: event.isPaid ? 'PENDING' : 'CONFIRMED',
+          approvalStatus, approvalSource: autoApproved ? 'same_college' : null,
+        },
+        select: { userId: true, eventId: true, uniquePassId: true, paymentStatus: true, approvalStatus: true },
+      });
+      if (answers.size) await tx.registrationAnswer.createMany({
+        data: [...answers].map(([questionId, answer]) => ({ questionId, userId, eventId, answer })),
+      });
+      if (approvalStatus === 'pending') await tx.eventQueue.create({ data: { eventId, userId } });
+      return { registration, event, autoApproved, promotions };
+    });
+    if ('error' in result && result.status) return jsonError(c, requestId, result.error, result.status);
+    if (!result.registration || !result.event) throw new Error('Registration transaction returned no result');
+    const { registration, event, autoApproved, promotions } = result;
+    const { approvalStatus } = registration;
+    deliverPromotions(c, eventId, promotions);
+    if (approvalStatus !== 'waitlisted') {
+      c.executionCtx.waitUntil(notifyOrganisersOfRegistration(prisma, getFcmCfg(c), {
+        eventId, attendeeId: userId, needsApproval: approvalStatus === 'pending', paymentToReview: Boolean(event.isPaid), autoApproved,
+      }));
+    }
+    if (approvalStatus === 'approved') {
+      c.executionCtx.waitUntil(notifyFollowersOfRegistration(prisma, getFcmCfg(c), { userId, eventId, eventName: event.EventName }));
+    }
+    const guestUpdate = approvalStatus === 'waitlisted'
+      ? { title: 'You joined the waitlist', body: 'We will let you know if a place opens up for ' + event.EventName + '.' }
+      : approvalStatus === 'pending'
+        ? { title: 'Registration request received', body: 'Your request for ' + event.EventName + ' is awaiting approval.' }
+        : event.isPaid
+          ? { title: 'Payment submitted', body: 'The organizer will review your payment for ' + event.EventName + '.' }
+          : { title: 'Registration confirmed', body: 'You are registered for ' + event.EventName + '.' };
+    c.executionCtx.waitUntil(createNotification(prisma as unknown as AppPrismaClient, getFcmCfg(c), {
+      userId, type: 'event_approval', ...guestUpdate,
+      data: { eventId, route: '/events/' + eventId }, push: true,
+    }));
+    const msg = approvalStatus === 'waitlisted' ? 'You joined the waitlist'
+      : approvalStatus === 'pending' ? 'Registered and awaiting approval' : 'Registered successfully';
+    const pass = approvalStatus === 'waitlisted' ? null : registration.uniquePassId;
+    if (legacy) return c.json({ msg, registration: { ...registration, uniquePassId: pass } }, 201);
     return c.json({
-      msg: 'registered successfully',
-      ForkedUpId: response.uniquePassId,
-      paymentStatus: response.paymentStatus,
+      msg, ForkedUpId: pass, paymentStatus: registration.paymentStatus,
       requiresPaymentVerification: event.isPaid,
-      approvalStatus: 'confirmed',
+      approvalStatus: approvalStatus === 'approved' ? 'confirmed' : approvalStatus,
     }, 200);
   } catch (err: any) {
-    if (err?.code === 'P2002') return jsonError(c, requestId, 'you are already registered for this event', 409);
+    if (err?.code === 'P2002') return jsonError(c, requestId, 'You are already registered for this event', 409);
     logger.error(`[${requestId}] registerEvent error`, { error: err.message });
     return jsonError(c, requestId, 'internal server error', 500, err);
   }
-});
-
-// ── POST /addSpeakers ─────────────────────────────────────────
-
+}
 router.post('/addSpeakers', authMiddleware, specificClubHeadAuthMiddleware, async (c) => {
   const requestId = generateRequestId();
   const { profilePic, about, name, email, eventId } = await readJson(c);
@@ -1148,7 +1181,14 @@ router.put('/event/:id', authMiddleware, specificClubHeadAuthMiddleware, async (
   try {
     const previous = await prisma.event.findUnique({ where: { id: eventId }, select: { startDate: true, endDate: true, Venue: true, EventMode: true, whatsappLink: true, coreTeamOnly: true, collegeStudentsOnly: true, acceptanceBased: true } });
     if (!previous) return c.json({ msg: 'Event not found' }, 404);
-    const updated = await prisma.event.update({ where: { id: eventId }, data: updateData, select: eventSelectBase });
+    const { updated, promotions } = updateData.maxParticipants !== undefined ? await prisma.$transaction(async (tx) => {
+      const current = await lockEventRegistration(tx, eventId);
+      const updated = await tx.event.update({ where: { id: eventId }, data: updateData, select: eventSelectBase });
+      const promotions = current && current.maxParticipants !== updated.maxParticipants
+        ? await promoteWaitlist(tx, updated) : [];
+      return { updated, promotions };
+    }) : { updated: await prisma.event.update({ where: { id: eventId }, data: updateData, select: eventSelectBase }), promotions: [] };
+    deliverPromotions(c, eventId, promotions);
     const same = (left: unknown, right: unknown) => String(left ?? '') === String(right ?? '');
     const previousWhatsApp = previous.whatsappLink?.trim() || '';
     const updatedWhatsApp = updated.whatsappLink?.trim() || '';
@@ -1257,38 +1297,163 @@ router.get('/eventQueue/:eventId', authMiddleware, async (c) => {
   }
 });
 
-router.put('/eventQueue/:eventId/approve', authMiddleware, async (c) => {
-  const requestId = generateRequestId();
-  const eventId = c.req.param('eventId');
-  const { userId, accepted } = await readJson(c);
-  if (!userId) return c.json({ msg: 'User ID is required' }, 400);
-  if (typeof accepted !== 'boolean') return c.json({ msg: 'A valid approval decision is required' }, 400);
-  const prisma = c.get('prisma');
-  try {
-    // Express had no ownership check here; only the event's club managers may approve.
-    const { event, allowed } = await managesEventClub(prisma, eventId, c.get('userId'));
-    if (!event) return c.json({ msg: 'Event not found' }, 404);
-    if (!allowed) return c.json({ msg: 'Access denied. Only club heads or core members can approve registrations' }, 403);
 
-    const decision = await prisma.userEvents.updateMany({
-      where: { eventId, userId, approvalStatus: 'pending' },
-      data: { approvalStatus: accepted ? 'approved' : 'rejected' },
+const decisionSchema = z.object({
+  userId: z.string().min(1).optional(),
+  userIds: z.array(z.string().min(1)).min(1).max(5000).optional(),
+  accepted: z.boolean(),
+}).refine((body) => Boolean(body.userId) !== Boolean(body.userIds));
+
+router.put('/eventQueue/:eventId/approve', authMiddleware, async (c) => {
+  const eventId = c.req.param('eventId');
+  const parsed = decisionSchema.safeParse(await readJson(c));
+  if (!parsed.success) return c.json({ msg: 'Select registrants and an approval decision' }, 400);
+  const { userId, userIds, accepted } = parsed.data;
+  const ids = userIds ?? [userId!];
+  const prisma = c.get('prisma');
+  const { event, allowed } = await managesEventClub(prisma, eventId, c.get('userId'));
+  if (!event) return c.json({ msg: 'Event not found' }, 404);
+  if (!allowed) return c.json({ msg: 'Only event organizers can decide registrations' }, 403);
+
+  const result = await prisma.$transaction(async (tx) => {
+    const currentEvent = await lockEventRegistration(tx, eventId);
+    if (!currentEvent) return null;
+    const pending = await tx.userEvents.findMany({
+      where: { eventId, userId: { in: ids }, approvalStatus: 'pending' },
+      orderBy: [{ joinedAt: 'asc' }, { userId: 'asc' }],
+      select: { userId: true },
     });
-    if (!decision.count) return c.json({ msg: 'No pending registration found' }, 404);
-    await prisma.eventQueue.deleteMany({ where: { eventId, userId } });
-    c.executionCtx.waitUntil(notifyEventDecision(prisma, getFcmCfg(c), eventId, event.EventName, userId, accepted));
-    if (accepted) {
-      c.executionCtx.waitUntil(notifyFollowersOfRegistration(prisma, getFcmCfg(c), { userId, eventId, eventName: event.EventName }));
+    let available = pending.length;
+    if (accepted && currentEvent.maxParticipants != null) {
+      const approved = await tx.userEvents.count({ where: { eventId, approvalStatus: 'approved' } });
+      available = Math.max(0, currentEvent.maxParticipants - approved);
     }
-    return c.json({ msg: 'User accepted successfully' }, 200);
-  } catch (err: any) {
-    logger.error(`[${requestId}] approve queue error`, { error: err.message });
-    return c.json({ msg: 'Internal server error' }, 500);
+    if (accepted && eventHasEnded(currentEvent)) available = 0;
+    const updatedUserIds = pending.slice(0, available).map(({ userId }) => userId);
+    if (updatedUserIds.length) {
+      await tx.userEvents.updateMany({
+        where: { eventId, userId: { in: updatedUserIds }, approvalStatus: 'pending' },
+        data: { approvalStatus: accepted ? 'approved' : 'rejected', approvalSource: 'manual' },
+      });
+      await tx.eventQueue.deleteMany({ where: { eventId, userId: { in: updatedUserIds } } });
+    }
+    const promotions = !accepted && updatedUserIds.length ? await promoteWaitlist(tx, currentEvent) : [];
+    return { updatedUserIds, promotions, capacityBlocked: pending.length > updatedUserIds.length };
+  });
+  if (!result) return c.json({ msg: 'Event not found' }, 404);
+  if (!result.updatedUserIds.length && userId) {
+    return result.capacityBlocked
+      ? c.json({ msg: 'No seats available, or the event has ended' }, 409)
+      : c.json({ msg: 'No pending registration found' }, 404);
   }
+  const { updatedUserIds, promotions, capacityBlocked } = result;
+  deliverPromotions(c, eventId, promotions);
+  if (updatedUserIds.length) {
+    c.executionCtx.waitUntil(sendToMany(prisma as unknown as AppPrismaClient, getFcmCfg(c), {
+      userIds: updatedUserIds,
+      type: 'event_approval',
+      push: true,
+      message: { title: accepted ? 'Registration approved' : 'Registration declined',
+      body: accepted ? 'You were approved for ' + event.EventName + '.' : 'Your registration for ' + event.EventName + ' was declined.',
+      data: { eventId, route: '/events/' + eventId } },
+    }));
+    if (accepted && userId) c.executionCtx.waitUntil(notifyFollowersOfRegistration(prisma, getFcmCfg(c), { userId, eventId, eventName: event.EventName }));
+  }
+  return c.json({ msg: accepted ? 'Registrations approved' : 'Registrations declined', updatedUserIds, capacityBlocked }, 200);
 });
 
-// ── GET /participants/:eventId — attendee list (JSON or ?format=csv) ──
-// Ported from Express eventAttendees; same response shapes.
+router.get('/eventQueue/:eventId/insights', authMiddleware, async (c) => {
+  const eventId = c.req.param('eventId');
+  const prisma = c.get('prisma');
+  const { event, allowed } = await managesEventClub(prisma, eventId, c.get('userId'));
+  if (!event) return c.json({ msg: 'Event not found' }, 404);
+  if (!allowed) return c.json({ msg: 'Only event organizers can view insights' }, 403);
+  const [settings, statuses, checkedIn, ratings, autoApprovedCount, autoApproved] = await Promise.all([
+    prisma.event.findUnique({ where: { id: eventId }, select: { acceptanceBased: true, isPaid: true, autoApproveSameCollege: true, maxParticipants: true } }),
+    prisma.userEvents.groupBy({ by: ['approvalStatus'], where: { eventId }, _count: { _all: true } }),
+    prisma.userEvents.count({ where: { eventId, approvalStatus: 'approved', checkedInAt: { not: null } } }),
+    prisma.userEvents.groupBy({ by: ['eventRating'], where: { eventId, eventRating: { not: null } }, _count: { _all: true } }),
+    prisma.userEvents.count({ where: { eventId, approvalSource: 'same_college', approvalStatus: 'approved' } }),
+    prisma.userEvents.findMany({
+      where: { eventId, approvalSource: 'same_college', approvalStatus: 'approved' },
+      orderBy: [{ joinedAt: 'desc' }, { userId: 'asc' }], take: 50,
+      select: { userId: true, user: { select: { name: true, collegeName: true } } },
+    }),
+  ]);
+  const counts = Object.fromEntries(statuses.map((row) => [row.approvalStatus, row._count._all]));
+  const ratingCount = ratings.reduce((sum, row) => sum + row._count._all, 0);
+  const ratingAverage = ratingCount
+    ? ratings.reduce((sum, row) => sum + (row.eventRating ?? 0) * row._count._all, 0) / ratingCount
+    : null;
+  const approved = counts.approved ?? 0;
+  return c.json({
+    settings, counts, checkedIn, autoApprovedCount, autoApproved, ratingCount, ratingAverage,
+    showUpRate: approved ? checkedIn / approved : null,
+    ratingDistribution: ratings.map((row) => ({ rating: row.eventRating, count: row._count._all })),
+  });
+});
+
+router.put('/eventQueue/:eventId/settings', authMiddleware, async (c) => {
+  const eventId = c.req.param('eventId');
+  const parsed = z.object({ autoApproveSameCollege: z.boolean() }).safeParse(await readJson(c));
+  if (!parsed.success) return c.json({ msg: 'Choose whether same-college auto-approval is enabled' }, 400);
+  const prisma = c.get('prisma');
+  const { event, allowed } = await managesEventClub(prisma, eventId, c.get('userId'));
+  if (!event) return c.json({ msg: 'Event not found' }, 404);
+  if (!allowed) return c.json({ msg: 'Only event organizers can change approval settings' }, 403);
+  const result = await prisma.$transaction(async (tx) => {
+    const current = await lockEventRegistration(tx, eventId);
+    if (!current) return null;
+    if (parsed.data.autoApproveSameCollege && (!current.acceptanceBased || current.isPaid || isPlaceholderCollege(current.university))) return null;
+    return tx.event.update({ where: { id: eventId }, data: parsed.data, select: { autoApproveSameCollege: true } });
+  });
+  return result ? c.json(result, 200) : c.json({ msg: 'Auto-approval requires a free approval-based event with a named college' }, 409);
+});
+
+router.get('/my-upcoming-reminders', authMiddleware, async (c) => {
+  const prisma = c.get('prisma');
+  const now = Date.now();
+  const from = new Date(now - 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const registrations = await prisma.userEvents.findMany({
+    where: { userId: c.get('userId'), approvalStatus: 'approved', paymentStatus: 'CONFIRMED', event: { startDate: { gte: from } } },
+    orderBy: { event: { startDate: 'asc' } }, take: 100,
+    select: { event: { select: { id: true, EventName: true, startDate: true, Venue: true } } },
+  });
+  const events = registrations.flatMap(({ event }) => {
+    const start = eventTime(event.startDate);
+    return start !== null && start > now ? [{
+      eventId: event.id, eventName: event.EventName, startDate: new Date(start).toISOString(), venue: event.Venue,
+    }] : [];
+  });
+  return c.json({ events });
+});
+
+router.get('/event/:id/feedback', authMiddleware, async (c) => {
+  const prisma = c.get('prisma');
+  const eventId = c.req.param('id');
+  const registration = await prisma.userEvents.findUnique({
+    where: { userId_eventId: { userId: c.get('userId'), eventId } },
+    select: { approvalStatus: true, eventRating: true, event: { select: { endDate: true } } },
+  });
+  const eligible = Boolean(registration?.approvalStatus === 'approved' && eventHasEnded(registration.event));
+  return c.json({ eligible, rating: eligible ? registration?.eventRating ?? null : null });
+});
+
+router.put('/event/:id/feedback', authMiddleware, async (c) => {
+  const parsed = z.object({ rating: z.number().int().min(1).max(10) }).safeParse(await readJson(c));
+  if (!parsed.success) return c.json({ msg: 'Choose a rating from 1 to 10' }, 400);
+  const eventId = c.req.param('id');
+  const prisma = c.get('prisma');
+  const event = await prisma.event.findUnique({ where: { id: eventId }, select: { endDate: true } });
+  if (!event || !eventHasEnded(event)) return c.json({ msg: 'Feedback opens after the event' }, 409);
+  const result = await prisma.userEvents.updateMany({
+    where: { userId: c.get('userId'), eventId, approvalStatus: 'approved' },
+    data: { eventRating: parsed.data.rating },
+  });
+  if (!result.count) return c.json({ msg: 'Only approved registrants can rate this event' }, 403);
+  return c.json({ rating: parsed.data.rating }, 200);
+});
+
 
 const csvCell = (v: unknown): string => {
   if (v == null) return '';
@@ -1304,7 +1469,7 @@ const csvCell = (v: unknown): string => {
 type AttendeeFilters = { where: any; filtered: boolean; key: string };
 
 const PAYMENT_FILTERS = ['CONFIRMED', 'PENDING', 'REJECTED'];
-const APPROVAL_FILTERS = ['pending', 'approved', 'rejected'];
+const APPROVAL_FILTERS = ['pending', 'approved', 'rejected', 'waitlisted'];
 
 async function attendeeFilters(prisma: any, eventId: string, query: (k: string) => string | undefined): Promise<AttendeeFilters> {
   const q = (query('q') ?? '').trim().slice(0, 100);
