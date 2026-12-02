@@ -1,3 +1,4 @@
+import webhooksRouter from './routes/webhooks';
 /**
  * Cloudflare Worker entry point — fully isolated from the Express app.
  * All routes are self-contained under src/worker/.
@@ -85,6 +86,7 @@ app.get('/health', (c) => c.json({ msg: 'good health', runtime: 'cloudflare-work
 // ── API routes ────────────────────────────────────────────────
 
 // Auth + user (share /api/v1/user prefix, same as Express)
+app.route('/webhooks', webhooksRouter);
 app.route('/api/v1/user', authRouter);
 app.route('/api/v1/user', userRouter);
 

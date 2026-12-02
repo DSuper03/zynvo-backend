@@ -53,6 +53,7 @@
     "nodemailer": "^6.10.0",
     "nodemon": "^3.1.9",
     "pg": "^8.16.3",
+    "svix": "^2.11.2",
     "swagger-autogen": "^2.23.7",
     "swagger-ui-express": "^5.0.1",
     "winston": "^3.17.0",
@@ -60,6 +61,7 @@
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261027.1",
+    "@electric-sql/pglite": "^0.3.15",
     "@types/jsonwebtoken": "^9.0.9",
     "@types/node": "^22.19.3",
     "@types/pg": "^8.15.6",
@@ -68,8 +70,7 @@
     "ts-node": "^10.9.2",
     "tsx": "^4.21.0",
     "typescript": "^5.9.3",
-    "vitest": "^3.2.4",
-    "@electric-sql/pglite": "^0.3.15"
+    "vitest": "^3.2.4"
   },
   "prisma": {
     "seed": "ts-node prisma/seed.ts"
