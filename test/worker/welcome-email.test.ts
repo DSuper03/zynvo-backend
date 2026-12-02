@@ -157,6 +157,43 @@ describe('Clerk welcome webhook', () => {
     ).toBe('a@example.com');
     expect(s.db.$executeRaw).toHaveBeenCalledTimes(3);
   });
+  it('logs fetch failures with stage and redacts credentials while retaining the claim', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const s = setup();
+    s.fetch.mockRejectedValue(
+      new Error(`Connection failed ${env.ZEPTOMAIL_TOKEN} ${secret}`)
+    );
+    expect((await s.send()).status).toBe(200);
+    await Promise.all(s.pending);
+    expect(log).toHaveBeenCalledWith(
+      'Welcome email failed; manual follow-up required',
+      {
+        clerkId: 'user_1',
+        stage: 'send',
+        error: 'Error: Connection failed [REDACTED] [REDACTED]',
+      }
+    );
+    await s.send();
+    await Promise.all(s.pending);
+    expect(s.fetch).toHaveBeenCalledTimes(1);
+  });
+  it('distinguishes a database failure after provider acceptance from a send failure', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const s = setup();
+    s.db.$executeRaw
+      .mockResolvedValueOnce(1)
+      .mockRejectedValueOnce(new Error('Database unavailable'));
+    expect((await s.send()).status).toBe(200);
+    await Promise.all(s.pending);
+    expect(log).toHaveBeenCalledWith(
+      'Welcome email failed; manual follow-up required',
+      {
+        clerkId: 'user_1',
+        stage: 'mark_sent',
+        error: 'Error: Database unavailable',
+      }
+    );
+  });
   it('honors the kill switch', async () => {
     const s = setup('false');
     expect((await s.send()).status).toBe(200);
