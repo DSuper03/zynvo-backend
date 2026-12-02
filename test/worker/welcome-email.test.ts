@@ -41,9 +41,11 @@ describe('sendEmail', () => {
       Authorization: 'Zoho-enczapikey test-token',
     });
     expect(JSON.parse(init.body)).toEqual({
-      from: { address: 'noreply@mail.zynvosocial.com', name: 'ZYNVO' },
+      from: { address: 'noreply@mail.zynvosocial.com', name: 'ZynvoSocial' },
       to: [{ email_address: { address: message.to, name: 'Ada' } }],
-      reply_to: [{ address: 'team@zynvosocial.com', name: 'ZYNVO Team' }],
+      reply_to: [
+        { address: 'team@zynvosocial.com', name: 'ZynvoSocial Team' },
+      ],
       subject: 'Hi',
       htmlbody: message.html,
       textbody: 'Hi',
@@ -236,10 +238,13 @@ it('preserves punctuation and non-ASCII names in both email bodies over JSON', a
   const body = JSON.parse(wire);
   expect(body.htmlbody).toContain('<meta charset="utf-8">');
   expect(body.htmlbody).toContain('&rsquo;');
-  expect(body.htmlbody).toContain('&mdash; Team ZYNVO');
-  expect(body.htmlbody).toContain('ZYNVO &middot; zynvosocial.com');
+  expect(body.htmlbody).toContain('&mdash; Team ZynvoSocial');
+  expect(body.htmlbody).toContain('ZynvoSocial &middot; zynvosocial.com');
+  expect(body.htmlbody).toContain(
+    'src="https://www.zynvosocial.com/zynvo-new-logo.png"'
+  );
   expect(body.textbody).toContain('what\u2019s');
-  expect(body.textbody).toContain('\u2014 Team ZYNVO');
-  expect(body.textbody).toContain('ZYNVO \u00b7 zynvosocial.com');
+  expect(body.textbody).toContain('\u2014 Team ZynvoSocial');
+  expect(body.textbody).toContain('ZynvoSocial \u00b7 zynvosocial.com');
   expect(body.textbody).toContain('Jos\u00e9');
 });
