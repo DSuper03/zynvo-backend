@@ -735,3 +735,9 @@ model KolkataAlertSubscriber {
   userId String @id
   user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
 }
+
+// Separate from User: Clerk can deliver before the first app login creates User.
+model WelcomeEmailDelivery {
+  clerkId String @id
+  welcome_sent Boolean @default(false)
+}
