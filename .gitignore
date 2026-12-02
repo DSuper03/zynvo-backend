@@ -9,3 +9,4 @@ pnpm-error.log*
 todo.txt
 src/generated/
 prisma/seed.ts
+!.env.example
