@@ -28,7 +28,7 @@ export function createEmailSender(env: EmailEnv) {
           signal: controller.signal,
           headers: {
             Accept: 'application/json',
-            'Content-Type': 'application/json',
+            'Content-Type': 'application/json; charset=utf-8',
             Authorization: `Zoho-enczapikey ${env.ZEPTOMAIL_TOKEN}`,
           },
           body: JSON.stringify({
