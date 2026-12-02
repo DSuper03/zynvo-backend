@@ -37,7 +37,7 @@ describe('sendEmail', () => {
     expect(url).toBe('https://cpaas.zoho.in/v1.1/email');
     expect(init.headers).toEqual({
       Accept: 'application/json',
-      'Content-Type': 'application/json',
+      'Content-Type': 'application/json; charset=utf-8',
       Authorization: 'Zoho-enczapikey test-token',
     });
     expect(JSON.parse(init.body)).toEqual({
@@ -178,4 +178,31 @@ it('escapes names in HTML and includes equivalent text links', () => {
   const template = welcomeEmail('<Ada>', env.PLAY_STORE_URL);
   expect(template.html).toContain('&lt;Ada&gt;');
   expect(template.text).toContain(env.PLAY_STORE_URL);
+});
+
+it('preserves punctuation and non-ASCII names in both email bodies over JSON', async () => {
+  const template = welcomeEmail('Jos\u00e9', env.PLAY_STORE_URL);
+  const fetch = vi
+    .fn()
+    .mockResolvedValue(
+      Response.json({ data: [{ code: 'EM_104' }] }, { status: 201 })
+    );
+  vi.stubGlobal('fetch', fetch);
+  await createEmailSender(env)({
+    to: 'a@example.com',
+    toName: 'Jos\u00e9',
+    ...template,
+  });
+  const wire = new TextDecoder('utf-8', { fatal: true }).decode(
+    new TextEncoder().encode(fetch.mock.calls[0][1].body)
+  );
+  const body = JSON.parse(wire);
+  expect(body.htmlbody).toContain('<meta charset="utf-8">');
+  expect(body.htmlbody).toContain('&rsquo;');
+  expect(body.htmlbody).toContain('&mdash; Team ZYNVO');
+  expect(body.htmlbody).toContain('ZYNVO &middot; zynvosocial.com');
+  expect(body.textbody).toContain('what\u2019s');
+  expect(body.textbody).toContain('\u2014 Team ZYNVO');
+  expect(body.textbody).toContain('ZYNVO \u00b7 zynvosocial.com');
+  expect(body.textbody).toContain('Jos\u00e9');
 });
