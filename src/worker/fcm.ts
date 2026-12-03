@@ -183,6 +183,7 @@ export async function sendToDeviceTokens(
   tokens: string[],
   notification: PushContent,
   data?: Record<string, string>,
+  options?: { ttlSeconds?: number },
 ): Promise<DeviceTokenPushResult> {
   if (tokens.length === 0) {
     return { successCount: 0, failureCount: 0, invalidTokens: [] };
@@ -209,6 +210,7 @@ export async function sendToDeviceTokens(
             notification: fcmNotification(notification),
             ...(data ? { data } : {}),
             ...alert,
+            android: { ...alert.android, ...(options?.ttlSeconds !== undefined ? { ttl: options.ttlSeconds + 's' } : {}) },
           },
         };
 

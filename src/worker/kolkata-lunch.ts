@@ -1,6 +1,6 @@
 ﻿import { createPrismaClient } from './db';
-import { isFcmConfigured, sendToTopic } from './fcm';
-import { kolkataAreas, isKolkataArea, kolkataTopic, lunchWindow } from './kolkata-areas';
+import { isFcmConfigured, sendToDeviceTokens } from './fcm';
+import { lunchWindow } from './kolkata-areas';
 import { kolkataTelegram } from './kolkata-curation';
 import { kolkataBotToken, kolkataReviewChat } from './kolkata-bot';
 import { readKccEvent } from './kolkata-source';
@@ -21,11 +21,10 @@ export async function deliverKolkataLunchAlerts(env: CFEnv, now = new Date()) {
   }
   try {
     const pending = await prisma.curatedKolkataEvent.findMany({
-      where: { notifyDay: window.day, alertArea: { not: null }, claimedAt: null, reviewedAt: { not: null } },
-      take: 3,
+      where: { notifyDay: window.day, alertArea: 'all', claimedAt: null, reviewedAt: { not: null } },
+      take: 1,
     });
     for (const event of pending) {
-      if (!isKolkataArea(event.alertArea)) continue;
       const claim = await prisma.curatedKolkataEvent.updateMany({
         where: { id: event.id, claimedAt: null },
         data: { claimedAt: now },
@@ -42,14 +41,44 @@ export async function deliverKolkataLunchAlerts(env: CFEnv, now = new Date()) {
         const remainingSeconds = Math.floor((deadline - Date.now()) / 1000);
         if (remainingSeconds < 1) continue;
         await prisma.curatedKolkataEvent.update({ where: { id: event.id }, data: { publishedAt: now } });
-        await sendToTopic(fcm, kolkataTopic(event.alertArea), {
-          title: kolkataAreas[event.alertArea] + ' · ' + event.title,
-          body: [event.venue, event.dateLabel, event.priceLabel].filter(Boolean).join(' · ').slice(0, 250),
-        }, {
-          type: 'kolkata_event',
-          externalUrl: event.sourceUrl,
-          route: '/kolkata-events/' + event.id,
-        }, { ttlSeconds: remainingSeconds });
+        // Direct device delivery includes existing installations, with no new
+        // topic subscription or campus selection required.
+        let afterId: string | undefined;
+        for (;;) {
+          const users: { id: string; name: string | null }[] = await prisma.user.findMany({
+            where: {
+              ...(afterId ? { id: { gt: afterId } } : {}),
+              deviceTokens: { some: {} },
+            },
+            orderBy: { id: 'asc' }, take: 100,
+            select: { id: true, name: true },
+          });
+          const devices = await prisma.deviceToken.findMany({
+            where: { userId: { in: users.map(({ id }) => id) } }, select: { userId: true, token: true },
+          });
+          for (let i = 0; i < users.length; i += 10) {
+            if (Date.now() >= deadline) break;
+            const deliveries = await Promise.allSettled(users.slice(i, i + 10).map(async (user) => {
+              const firstName = user.name?.trim().split(/\s+/)[0]?.slice(0, 30);
+              const result = await sendToDeviceTokens(fcm, devices.filter(({ userId }) => userId === user.id).map(({ token }) => token), {
+                title: event.title,
+                body: [(firstName ? firstName + ', ' : '') + 'your Kolkata pick today', event.venue, event.dateLabel, event.priceLabel].filter(Boolean).join(' | ').slice(0, 250),
+              }, {
+                type: 'kolkata_event', externalUrl: event.sourceUrl, route: '/kolkata-events/' + event.id,
+              }, { ttlSeconds: Math.max(0, Math.floor((deadline - Date.now()) / 1000)) });
+              if (result.failureCount) logger.warn('Kolkata push failures', { userId: user.id, failed: result.failureCount });
+              if (result.invalidTokens.length) await prisma.deviceToken.deleteMany({
+                where: { userId: user.id, token: { in: result.invalidTokens } },
+              });
+            }));
+            if (deliveries.some((result) => result.status === 'rejected')) {
+              logger.error('Some Kolkata device deliveries could not be confirmed', { id: event.id });
+              await tellReviewer('Some device deliveries failed for ' + event.title + '. Check worker logs.');
+            }
+          }
+          if (users.length < 100 || Date.now() >= deadline) break;
+          afterId = users[users.length - 1].id;
+        }
       } catch {
         logger.error('Kolkata lunchtime push could not be confirmed', { id: event.id });
         await tellReviewer('Could not confirm delivery for ' + event.title + '.');

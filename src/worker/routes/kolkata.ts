@@ -2,10 +2,9 @@
 import { html } from 'hono/html';
 import type { CFEnv, HonoEnv } from '../types';
 import { authMiddleware } from '../middleware/auth';
-import { isFcmConfigured, subscribeTokensToTopic, unsubscribeTokensFromTopic } from '../fcm';
-import { logger } from '../logger';
-import { KOLKATA_TOPIC, kolkataReviewButtons, kolkataTelegram } from '../kolkata-curation';
-import { campusArea, isKolkataArea, kolkataAreas, kolkataTopic, kolkataTopics, lunchWindow } from '../kolkata-areas';
+import { isFcmConfigured } from '../fcm';
+import { kolkataReviewButtons, kolkataTelegram } from '../kolkata-curation';
+import { isKolkataArea, kolkataAreas, lunchWindow } from '../kolkata-areas';
 import { readKccEvent } from '../kolkata-source';
 import { isKolkataReviewer, kolkataBotToken, kolkataReviewChat, kolkataWebhookSecret } from '../kolkata-bot';
 
@@ -21,44 +20,9 @@ const fcmConfig = (env: CFEnv) => ({
 // Older app builds still request this collection.
 router.get('/', (c) => c.json({ events: [] }));
 
-router.get('/alerts', authMiddleware, async (c) => {
-  const prisma = c.get('prisma');
-  const userId = c.get('userId');
-  const [subscription, user] = await Promise.all([
-    prisma.kolkataAlertSubscriber.findUnique({ where: { userId } }),
-    prisma.user.findUnique({ where: { id: userId }, select: { collegeName: true } }),
-  ]);
-  return c.json({ enabled: !!subscription, area: subscription?.area ?? campusArea(user?.collegeName) });
-});
-
-router.put('/alerts', authMiddleware, async (c) => {
-  const body = await c.req.json().catch(() => null);
-  if (typeof body?.enabled !== 'boolean') return c.json({ msg: 'Choose whether to enable alerts' }, 400);
-  const prisma = c.get('prisma');
-  const userId = c.get('userId');
-  const fcm = fcmConfig(c.env);
-  if (!isFcmConfigured(fcm)) return c.json({ msg: 'Push alerts are temporarily unavailable' }, 503);
-  try {
-    const user = await prisma.user.findUnique({ where: { id: userId }, select: { collegeName: true } });
-    const area = isKolkataArea(body.area) ? body.area : campusArea(user?.collegeName);
-    if (body.enabled && !area) return c.json({ msg: 'Choose your campus area first' }, 400);
-    const devices = await prisma.deviceToken.findMany({ where: { userId, platform: 'android' }, select: { token: true } });
-    const tokens = devices.map(({ token }) => token);
-    const target = body.enabled && area ? kolkataTopic(area) : null;
-    const stale = [KOLKATA_TOPIC, ...kolkataTopics].filter((topic) => topic !== target);
-    await Promise.all(stale.map((topic) => unsubscribeTokensFromTopic(fcm, tokens, topic)));
-    if (target && area) {
-      await subscribeTokensToTopic(fcm, tokens, target);
-      await prisma.kolkataAlertSubscriber.upsert({ where: { userId }, create: { userId, area }, update: { area } });
-    } else {
-      await prisma.kolkataAlertSubscriber.deleteMany({ where: { userId } });
-    }
-    return c.json({ enabled: body.enabled, area });
-  } catch (err: any) {
-    logger.error('Kolkata alert toggle failed', { enabled: body.enabled, error: err?.message ?? String(err) });
-    return c.json({ msg: 'Could not change Kolkata alerts. Try again.' }, 503);
-  }
-});
+// Compatibility for older builds. City alerts no longer have in-app preferences.
+router.get('/alerts', authMiddleware, (c) => c.json({ enabled: true, area: null }));
+router.put('/alerts', authMiddleware, (c) => c.json({ msg: 'Update Zynvo: campus alert preferences have been removed.' }, 410));
 
 router.post('/telegram', async (c) => {
   const secret = await kolkataWebhookSecret(c.env);
@@ -123,13 +87,12 @@ router.post('/telegram', async (c) => {
   if (action === 'notify' && !isFcmConfigured(fcm)) return answer('Push is unavailable. Try again later.');
   const window = lunchWindow(now);
   if (action === 'notify') {
-    if (!isKolkataArea(area)) {
+    if (area !== 'all') {
       await kolkataTelegram(c.env, 'editMessageReplyMarkup', {
         chat_id: reviewer, message_id: query.message.message_id, reply_markup: kolkataReviewButtons(id),
       }).catch(() => undefined);
-      return answer('Choose the campus area to queue this alert.');
+      return answer('Audience changed: approve again to notify all users.');
     }
-    if (event.alertArea && area !== event.alertArea) return answer('This spot is assigned to a different area.');
     if (event.endsAt <= window.startsAt) return answer('This pick expires before the next lunchtime window.');
   }
   if (action === 'notify' && id.startsWith('kcc-')) {
@@ -153,7 +116,7 @@ router.post('/telegram', async (c) => {
     if (!result.count) return answer('Already reviewed.');
   } catch (error) {
     if (notifyDay && typeof error === 'object' && error && 'code' in error && error.code === 'P2002') {
-      return answer('An alert is already queued for this area and date.');
+      return answer('An alert is already queued for all users on this date.');
     }
     throw error;
   }
