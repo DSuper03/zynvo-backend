@@ -250,7 +250,7 @@ router.post('/event', authMiddleware, clubHeadAuthMiddleware, async (c) => {
       c.executionCtx.waitUntil(notifyCoreTeamOfEvent(prisma, getFcmCfg(c), { id: response.id, name: parsedData.data.eventName, clubId, creatorId: userId }));
     } else {
       c.executionCtx.waitUntil(notifyUsersOfPublicEvent(prisma, getFcmCfg(c), {
-        id: response.id, name: parsedData.data.eventName, clubName,
+        id: response.id, name: parsedData.data.eventName, clubName, clubId,
       }));
     }
     return c.json({ msg: 'event created', id: response.id }, 201);
@@ -418,7 +418,7 @@ const managesEventClub = async (prisma: any, eventId: string, userId: string) =>
   const [user, event] = await Promise.all([
     prisma.user.findUnique({ where: { id: userId }, select: { email: true } }),
     prisma.event.findUnique({ where: { id: eventId }, select: {
-      clubId: true, EventName: true, applicationStatus: true,
+      clubId: true, EventName: true, applicationStatus: true, coreTeamOnly: true,
       coHosts: { where: { userId }, select: { userId: true }, take: 1 },
     } }),
   ]);
@@ -551,7 +551,9 @@ router.post('/event/:id/cancel', authMiddleware, async (c) => {
     const registrations = await tx.userEvents.findMany({
       where: { eventId, approvalStatus: { in: ['approved', 'pending', 'waitlisted'] } }, select: { userId: true },
     });
-    return { name: current.EventName, userIds: registrations.map(row => row.userId) };
+    const followers = !event.coreTeamOnly
+      ? await tx.clubFollow.findMany({ where: { clubId: event.clubId }, select: { userId: true } }) : [];
+    return { name: current.EventName, userIds: [...registrations, ...followers].map(row => row.userId) };
   });
   if (!cancellation) return c.json({ msg: 'This event cannot be cancelled' }, 409);
   if (cancellation.userIds.length) {
@@ -1319,8 +1321,10 @@ router.delete('/event/:id', authMiddleware, specificClubHeadAuthMiddleware, asyn
   try {
     const existing = await prisma.event.findUnique({
       where: { id: eventId },
-      select: { EventName: true, applicationStatus: true, attendees: { select: { userId: true } } },
+      select: { EventName: true, clubId: true, coreTeamOnly: true, applicationStatus: true, attendees: { select: { userId: true } } },
     });
+    const followers = existing && !existing.coreTeamOnly
+      ? await prisma.clubFollow.findMany({ where: { clubId: existing.clubId }, select: { userId: true } }) : [];
     await prisma.$transaction([
       prisma.registrationAnswer.deleteMany({ where: { eventId } }),
       prisma.eventCustomQuestion.deleteMany({ where: { eventId } }),
@@ -1339,7 +1343,7 @@ router.delete('/event/:id', authMiddleware, specificClubHeadAuthMiddleware, asyn
       c.executionCtx.waitUntil(notifyEventCancelled(prisma, getFcmCfg(c), {
         id: eventId,
         name: existing.EventName,
-        userIds: existing.attendees.map((row: { userId: string }) => row.userId),
+        userIds: [...existing.attendees, ...followers].map((row: { userId: string }) => row.userId),
       }));
     }
     return c.json({ msg: 'Event deleted successfully' }, 200);

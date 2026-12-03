@@ -8,6 +8,7 @@ datasource db {
 }
 
 model User {
+  clubFollows ClubFollow[]
   eventCoHosts EventCoHost[]
   kolkataAlertSubscription KolkataAlertSubscriber?
   id            String         @id @default(cuid())
@@ -119,6 +120,7 @@ model Notification {
   @@index([userId, createdAt])
 }
 model clubs {
+  followers ClubFollow[]
   id            String                 @id @default(uuid())
   name          String
   collegeName   String
@@ -739,6 +741,16 @@ model KolkataAlertSubscriber {
   area   String?
   userId String @id
   user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model ClubFollow {
+  userId String
+  clubId String
+  createdAt DateTime @default(now())
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  club clubs @relation(fields: [clubId], references: [id], onDelete: Cascade)
+  @@id([userId, clubId])
+  @@index([clubId])
 }
 
 model EventCoHost {

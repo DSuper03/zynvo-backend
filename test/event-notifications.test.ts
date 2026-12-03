@@ -23,6 +23,7 @@ describe('event lifecycle notifications', () => {
   beforeEach(() => vi.clearAllMocks());
   const env = { NODE_ENV: 'test' };
   function setup(prisma: any) {
+    prisma.clubFollow ??= { findMany: vi.fn().mockResolvedValue([]) };
     prisma.$queryRaw ??= vi.fn().mockResolvedValue([]);
     prisma.$transaction ??= vi.fn(fn => fn(prisma));
     const tasks: Promise<unknown>[] = [];
@@ -36,24 +37,22 @@ describe('event lifecycle notifications', () => {
   const del = { method: 'DELETE' };
 
   it('alerts the other core members only for a core-team event', async () => {
-    const prisma = { event: { create: vi.fn().mockResolvedValue({ id: 'e1' }) }, clubs: { findUnique: vi.fn().mockResolvedValue({ founderEmail: 'founder@x.test', coremember1: 'core@x.test', coremember2: null, coremember3: null }) }, user: { findMany: vi.fn().mockResolvedValue([{ id: 'organizer' }, { id: 'core' }, { id: 'core' }]) } };
+    const prisma: any = { event: { create: vi.fn().mockResolvedValue({ id: 'e1' }) }, clubs: { findUnique: vi.fn().mockResolvedValue({ founderEmail: 'founder@x.test', coremember1: 'core@x.test', coremember2: null, coremember3: null }) }, user: { findMany: vi.fn().mockResolvedValue([{ id: 'organizer' }, { id: 'core' }, { id: 'core' }]) } };
     const { app, ctx, tasks } = setup(prisma);
     expect((await app.request('/event', post({ eventName: 'Private', coreTeamOnly: true, maxTeamSize: 1 }), env, ctx)).status).toBe(201);
     await Promise.all(tasks);
     expect(notification.sendToMany).toHaveBeenCalledWith(prisma, expect.anything(), expect.objectContaining({ userIds: ['core'], push: true, message: expect.objectContaining({ data: { eventId: 'e1', route: '/events/e1' } }) }));
     expect(sendToTopic).not.toHaveBeenCalled();
     tasks.length = 0; vi.clearAllMocks();
-    prisma.user.findMany.mockResolvedValue([{ id: 'organizer' }, { id: 'member' }, { id: 'nonmember' }]);
+    prisma.clubFollow.findMany.mockResolvedValue([{ userId: 'member' }, { userId: 'nonmember' }, { userId: 'member' }]);
     await app.request('/event', post({ eventName: 'Public', coreTeamOnly: false, maxTeamSize: 1 }), env, ctx);
     await Promise.all(tasks);
     expect(notification.sendToMany).toHaveBeenCalledWith(prisma, expect.anything(), expect.objectContaining({
-        userIds: ['organizer', 'member', 'nonmember'],
+        userIds: ['member', 'nonmember'], push: true,
       type: 'club_event',
       message: expect.objectContaining({ title: 'New from Club', body: 'Club is hosting Public.' }),
     }));
-    expect(sendToTopic).toHaveBeenCalledExactlyOnceWith(expect.anything(), 'all_users', expect.objectContaining({
-      title: 'New from Club', body: 'Club is hosting Public.',
-    }), { type: 'club_event', eventId: 'e1', route: '/events/e1' });
+    expect(sendToTopic).not.toHaveBeenCalled();
   });
 
   function approvalPrisma(pending: string[], capacity: number | null = null) {
@@ -227,6 +226,7 @@ describe('event lifecycle notifications', () => {
   it('cancels without deleting the event, notifies guests once, and disables check-in', async () => {
     const event = { id: 'e1', EventName: 'Meetup', clubId: 'club', applicationStatus: 'open' };
     const prisma = {
+      clubFollow: { findMany: vi.fn().mockResolvedValue([{ userId: 'follower' }, { userId: 'guest' }]) },
       user: { findUnique: vi.fn().mockResolvedValue({ email: 'founder@x.test' }) },
       clubs: { findUnique: vi.fn().mockResolvedValue({ founderEmail: 'founder@x.test' }) },
       event: {
@@ -247,7 +247,7 @@ describe('event lifecycle notifications', () => {
     expect(event.applicationStatus).toBe('cancelled');
     expect(prisma.event.update).toHaveBeenCalledTimes(1);
     expect(notification.sendToMany).toHaveBeenCalledExactlyOnceWith(prisma, expect.anything(), expect.objectContaining({
-      userIds: ['guest'], type: 'event_cancelled', push: true,
+      userIds: ['guest', 'follower'], type: 'event_cancelled', push: true,
     }));
     expect((await app.request('/event/e1/registration-state', put({ open: true }), env, ctx)).status).toBe(409);
     expect((await app.request('/eventQueue/e1/approve', put({ userId: 'guest', accepted: true }), env, ctx)).status).toBe(409);
