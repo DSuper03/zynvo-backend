@@ -7,12 +7,12 @@
  * two overlapping runs can never push twice.
  */
 
-import { LIVE_MS, dropWindowAt, isDue, pickQuestion, pickSendAt } from './policy';
+import { LIVE_MINUTES, LIVE_MS, dropWindowAt, isDue, pickQuestion, pickSendAt } from './policy';
 import { DROP_QUESTIONS, type DropQuestion } from './questions';
 
 export const DROP_TOPIC = 'campus_drop';
 export const DROP_ROUTE = '/drop';
-export const DROP_TITLE = `🔴 The Drop is live · 10 min`;
+export const DROP_TITLE = `🔴 The Drop is live · ${LIVE_MINUTES} min`;
 
 type Kv = {
   get(key: string): Promise<string | null>;
