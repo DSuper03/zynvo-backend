@@ -2,10 +2,12 @@
 import { html } from 'hono/html';
 import type { CFEnv, HonoEnv } from '../types';
 import { authMiddleware } from '../middleware/auth';
-import { isFcmConfigured, subscribeTokensToTopic, unsubscribeTokenFromTopic } from '../fcm';
+import { isFcmConfigured, subscribeTokensToTopic, unsubscribeTokensFromTopic } from '../fcm';
+import { logger } from '../logger';
 import { KOLKATA_TOPIC, kolkataReviewButtons, kolkataTelegram } from '../kolkata-curation';
 import { campusArea, isKolkataArea, kolkataAreas, kolkataTopic, kolkataTopics, lunchWindow } from '../kolkata-areas';
 import { readKccEvent } from '../kolkata-source';
+import { isKolkataReviewer, kolkataBotToken, kolkataReviewChat, kolkataWebhookSecret } from '../kolkata-bot';
 
 const router = new Hono<HonoEnv>();
 const eventFields = {
@@ -43,9 +45,8 @@ router.put('/alerts', authMiddleware, async (c) => {
     const devices = await prisma.deviceToken.findMany({ where: { userId, platform: 'android' }, select: { token: true } });
     const tokens = devices.map(({ token }) => token);
     const target = body.enabled && area ? kolkataTopic(area) : null;
-    for (const topic of [KOLKATA_TOPIC, ...kolkataTopics]) {
-      if (topic !== target) for (const token of tokens) await unsubscribeTokenFromTopic(fcm, token, topic);
-    }
+    const stale = [KOLKATA_TOPIC, ...kolkataTopics].filter((topic) => topic !== target);
+    await Promise.all(stale.map((topic) => unsubscribeTokensFromTopic(fcm, tokens, topic)));
     if (target && area) {
       await subscribeTokensToTopic(fcm, tokens, target);
       await prisma.kolkataAlertSubscriber.upsert({ where: { userId }, create: { userId, area }, update: { area } });
@@ -53,21 +54,22 @@ router.put('/alerts', authMiddleware, async (c) => {
       await prisma.kolkataAlertSubscriber.deleteMany({ where: { userId } });
     }
     return c.json({ enabled: body.enabled, area });
-  } catch {
+  } catch (err: any) {
+    logger.error('Kolkata alert toggle failed', { enabled: body.enabled, error: err?.message ?? String(err) });
     return c.json({ msg: 'Could not change Kolkata alerts. Try again.' }, 503);
   }
 });
 
 router.post('/telegram', async (c) => {
-  const secret = c.env.KOLKATA_WEBHOOK_SECRET;
-  if (!secret || !c.env.KOLKATA_BOT_TOKEN || c.req.header('X-Telegram-Bot-Api-Secret-Token') !== secret) {
+  const secret = await kolkataWebhookSecret(c.env);
+  if (!secret || !kolkataBotToken(c.env) || c.req.header('X-Telegram-Bot-Api-Secret-Token') !== secret) {
     return c.notFound();
   }
   const update = await c.req.json().catch(() => null);
   const query = update?.callback_query;
-  const reviewer = c.env.KOLKATA_REVIEWER_ID;
+  const reviewer = kolkataReviewChat(c.env);
   const message = update?.message;
-  if (reviewer && String(message?.from?.id) === reviewer && String(message?.chat?.id) === reviewer &&
+  if (reviewer && isKolkataReviewer(c.env, message?.chat?.id, message?.from?.id) &&
       typeof message.text === 'string' && message.text.startsWith('/spot ')) {
     const [area, title, venue, tip, extra] = message.text.slice(6).split('|').map((part: string) => part.trim());
     if (!isKolkataArea(area) || !title || !venue || !tip || extra || title.length > 80 || venue.length > 120 || tip.length > 110) {
@@ -95,7 +97,7 @@ router.post('/telegram', async (c) => {
     }
     return c.json({ ok: true });
   }
-  if (!reviewer || String(query?.from?.id) !== reviewer || String(query?.message?.chat?.id) !== reviewer ||
+  if (!reviewer || !isKolkataReviewer(c.env, query?.message?.chat?.id, query?.from?.id) ||
       typeof query.id !== 'string' || typeof query.data !== 'string') return c.json({ ok: true });
   if (/^publish:kcc-\d+$/.test(query.data)) {
     await kolkataTelegram(c.env, 'answerCallbackQuery', {

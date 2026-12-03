@@ -1,5 +1,5 @@
 import { createPrismaClient } from './db';
-import { isFcmConfigured, sendToTopic } from './fcm';
+import { ZYNVO_PUSH_LOGO, isFcmConfigured, sendToTopic } from './fcm';
 import type { CFEnv } from './types';
 
 export async function announcePlayRelease(env: CFEnv, versionCode: number, versionName: string) {
@@ -44,7 +44,7 @@ export async function announcePlayRelease(env: CFEnv, versionCode: number, versi
       if (users.length < pageSize) break;
       cursor = users[users.length - 1].id;
     }
-    await sendToTopic(fcm, 'all_users', copy, { type, ...data });
+    await sendToTopic(fcm, 'all_users', { ...copy, image: ZYNVO_PUSH_LOGO }, { type, ...data });
     await kv.put(key, 'sent');
     return true;
   } finally {

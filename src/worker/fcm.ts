@@ -9,6 +9,23 @@ import { logger } from './logger';
 
 export const ALL_USERS_TOPIC = 'all_users';
 
+/** Full-colour Zynvo logo for app-wide pushes (the small status-bar icon is always one colour). */
+export const ZYNVO_PUSH_LOGO = 'https://www.zynvosocial.com/zynvo-new-logo.png';
+
+/** Title and body, plus an optional picture shown on the right and expanded on Android. */
+export type PushContent = { title: string; body: string; image?: string | null };
+
+/** FCM fetches the picture itself, so only absolute https URLs are sent. */
+export function pushImage(value?: string | null): string | undefined {
+  const url = value?.trim();
+  return url && url.length <= 2048 && /^https:\/\/[^\s]+$/i.test(url) ? url : undefined;
+}
+
+function fcmNotification({ title, body, image }: PushContent) {
+  const picture = pushImage(image);
+  return picture ? { title, body, image: picture } : { title, body };
+}
+
 // ── Types ─────────────────────────────────────────────────────
 
 export type FcmConfig = {
@@ -103,10 +120,27 @@ async function buildServiceAccountJwt(cfg: FcmConfig): Promise<string> {
 
 /**
  * Exchange a service-account JWT for a short-lived Google OAuth2 access token.
- * In production you'd cache this token for up to 1 hour; for Workers the
- * per-request overhead is small enough to skip caching initially.
+ * Cached per isolate until shortly before it expires, so a request that makes
+ * several FCM calls signs one JWT and spends one subrequest on OAuth.
  */
-async function getAccessToken(cfg: FcmConfig): Promise<string> {
+const tokenCache = new Map<string, { token: Promise<string>; expiresAt: number }>();
+
+/** Test hook: forget cached access tokens. */
+export const clearAccessTokenCache = () => tokenCache.clear();
+
+function getAccessToken(cfg: FcmConfig): Promise<string> {
+  const cached = tokenCache.get(cfg.clientEmail);
+  if (cached && cached.expiresAt > Date.now()) return cached.token;
+  // Cache the pending request so parallel calls share one OAuth exchange.
+  const entry = { token: fetchAccessToken(cfg), expiresAt: Date.now() + 55 * 60_000 };
+  tokenCache.set(cfg.clientEmail, entry);
+  entry.token.catch(() => {
+    if (tokenCache.get(cfg.clientEmail) === entry) tokenCache.delete(cfg.clientEmail);
+  });
+  return entry.token;
+}
+
+async function fetchAccessToken(cfg: FcmConfig): Promise<string> {
   const jwt = await buildServiceAccountJwt(cfg);
 
   const resp = await fetch('https://oauth2.googleapis.com/token', {
@@ -147,7 +181,7 @@ export class FcmNotConfiguredError extends Error {
 export async function sendToDeviceTokens(
   cfg: FcmConfig,
   tokens: string[],
-  notification: { title: string; body: string },
+  notification: PushContent,
   data?: Record<string, string>,
 ): Promise<DeviceTokenPushResult> {
   if (tokens.length === 0) {
@@ -172,7 +206,7 @@ export async function sendToDeviceTokens(
         const body = {
           message: {
             token,
-            notification,
+            notification: fcmNotification(notification),
             ...(data ? { data } : {}),
             ...alert,
           },
@@ -216,7 +250,7 @@ export async function sendToDeviceTokens(
 export async function sendToTopic(
   cfg: FcmConfig,
   topic: string,
-  notification: { title: string; body: string },
+  notification: PushContent,
   data?: Record<string, string>,
   options?: { ttlSeconds?: number },
 ): Promise<void> {
@@ -227,7 +261,7 @@ export async function sendToTopic(
   const body = {
     message: {
       topic,
-      notification,
+      notification: fcmNotification(notification),
       ...(data ? { data } : {}),
       ...alert,
       android: {
@@ -271,6 +305,18 @@ export async function subscribeTokensToTopic(
   }
 }
 
+/** Unsubscribe up to 1000 tokens from a topic in one call (IID batchRemove). */
+export async function unsubscribeTokensFromTopic(
+  cfg: FcmConfig,
+  tokens: string[],
+  topic: string,
+): Promise<void> {
+  const batchSize = 1000;
+  for (let offset = 0; offset < tokens.length; offset += batchSize) {
+    await manageTopicSubscription(cfg, tokens.slice(offset, offset + batchSize), topic, 'batchRemove');
+  }
+}
+
 export async function unsubscribeTokenFromTopic(
   cfg: FcmConfig,
   token: string,
@@ -301,7 +347,9 @@ async function manageTopicSubscription(
   const { results } = await response.json() as { results?: Array<{ error?: string }> };
   if (results?.length !== tokens.length) throw new Error(`FCM returned incomplete ${action} results for ${topic}`);
   const errors = results.flatMap(({ error }) => error ? [error] : []);
-  const retryable = errors.find((error) => !['NOT_FOUND', 'INVALID_ARGUMENT'].includes(error));
+  // Per-token errors that retrying can't fix: the token is gone, malformed, or
+  // was issued for another Firebase project (old builds / reinstalls).
+  const retryable = errors.find((error) => !['NOT_FOUND', 'INVALID_ARGUMENT', 'PERMISSION_DENIED'].includes(error));
   if (retryable || (strict && errors.length)) {
     throw new Error(`FCM ${action} rejected ${topic}: ${retryable ?? errors[0]}`);
   }

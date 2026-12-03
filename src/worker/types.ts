@@ -6,6 +6,14 @@ import type { PrismaClient } from '@prisma/client';
 export type RateLimitBinding = { limit(options: { key: string }): Promise<{ success: boolean }> };
 
 export type CFEnv = {
+  ZEPTOMAIL_TOKEN?: string;
+  CLERK_WEBHOOK_SECRET?: string;
+  ZEPTOMAIL_API_URL?: string;
+  MAIL_FROM?: string;
+  MAIL_FROM_NAME?: string;
+  MAIL_REPLY_TO?: string;
+  PLAY_STORE_URL?: string;
+  WELCOME_EMAIL_ENABLED?: string;
   DATABASE_URL: string;
   JWT_SECRET: string;
   FE_URL: string;

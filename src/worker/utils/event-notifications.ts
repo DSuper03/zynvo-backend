@@ -1,7 +1,7 @@
 import type { FcmConfig } from '../fcm';
-import { isFcmConfigured, sendToTopic } from '../fcm';
+import { ZYNVO_PUSH_LOGO, isFcmConfigured, sendToTopic } from '../fcm';
 import { logger } from '../logger';
-import { createNotification, sendToMany } from './notification';
+import { createNotification, eventPoster, sendToMany } from './notification';
 
 const eventData = (eventId: string) => ({ eventId, route: `/events/${eventId}` });
 
@@ -72,7 +72,8 @@ export async function notifyUsersOfPublicEvent(prisma: any, fcm: FcmConfig, even
   const data = eventData(event.id);
   const push = async () => {
     if (!isFcmConfigured(fcm)) return;
-    await sendToTopic(fcm, 'all_users', copy, { type, ...data });
+    const poster = await eventPoster(prisma, event.id);
+    await sendToTopic(fcm, 'all_users', { ...copy, image: poster ?? ZYNVO_PUSH_LOGO }, { type, ...data });
   };
   const inbox = async () => {
     const batchSize = 500;

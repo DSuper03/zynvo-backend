@@ -46,6 +46,12 @@ namespace_id = "1005"
 simple = { limit = 100, period = 60 }
 
 [vars]
+ZEPTOMAIL_API_URL = "https://cpaas.zoho.in/v1.1/email"
+MAIL_FROM = "noreply@mail.zynvosocial.com"
+MAIL_FROM_NAME = "ZynvoSocial"
+MAIL_REPLY_TO = "team@zynvosocial.com"
+PLAY_STORE_URL = "https://play.google.com/store/apps/details?id=com.zynvosocial.app"
+WELCOME_EMAIL_ENABLED = "true"
 NODE_ENV = "production"
 FE_URL = "https://www.zynvosocial.com"
 
@@ -92,8 +98,30 @@ enabled = true
 
 [env.production]
 name = "zynvo-backend-worker"
-vars = { NODE_ENV = "production", FE_URL = "https://www.zynvosocial.com" }
+
 
 [env.staging]
 name = "zynvo-backend-worker-staging"
-vars = { NODE_ENV = "staging", FE_URL = "http://localhost:3000" }
+
+
+# Environment vars are not inherited from the top-level table.
+
+[env.production.vars]
+ZEPTOMAIL_API_URL = "https://cpaas.zoho.in/v1.1/email"
+MAIL_FROM = "noreply@mail.zynvosocial.com"
+MAIL_FROM_NAME = "ZynvoSocial"
+MAIL_REPLY_TO = "team@zynvosocial.com"
+PLAY_STORE_URL = "https://play.google.com/store/apps/details?id=com.zynvosocial.app"
+WELCOME_EMAIL_ENABLED = "true"
+NODE_ENV = "production"
+FE_URL = "https://www.zynvosocial.com"
+
+[env.staging.vars]
+ZEPTOMAIL_API_URL = "https://cpaas.zoho.in/v1.1/email"
+MAIL_FROM = "noreply@mail.zynvosocial.com"
+MAIL_FROM_NAME = "ZynvoSocial"
+MAIL_REPLY_TO = "team@zynvosocial.com"
+PLAY_STORE_URL = "https://play.google.com/store/apps/details?id=com.zynvosocial.app"
+WELCOME_EMAIL_ENABLED = "true"
+NODE_ENV = "staging"
+FE_URL = "http://localhost:3000"

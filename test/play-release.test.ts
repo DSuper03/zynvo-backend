@@ -18,7 +18,8 @@ vi.mock('../src/worker/db', () => ({
     $disconnect: mocks.disconnect,
   }),
 }));
-vi.mock('../src/worker/fcm', () => ({
+vi.mock('../src/worker/fcm', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/worker/fcm')>()),
   isFcmConfigured: () => true,
   sendToTopic: mocks.push,
 }));

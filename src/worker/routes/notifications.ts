@@ -6,7 +6,9 @@ import { generateRequestId, jsonError } from '../utils/response';
 import { logger } from '../logger';
 import {
   ALL_USERS_TOPIC,
+  ZYNVO_PUSH_LOGO,
   isFcmConfigured,
+  pushImage,
   subscribeTokenToTopic,
   unsubscribeTokenFromTopic,
   sendToDeviceTokens,
@@ -16,6 +18,7 @@ import {
 import { broadcast } from '../utils/notification';
 import { DROP_TOPIC } from '../campus-drop/tick';
 import { KOLKATA_TOPIC } from '../kolkata-curation';
+import { kolkataBotToken } from '../kolkata-bot';
 import { campusArea, isKolkataArea, kolkataTopic, kolkataTopics } from '../kolkata-areas';
 
 const router = new Hono<HonoEnv>();
@@ -51,7 +54,7 @@ router.post('/register', authMiddleware, async (c) => {
 
   const prisma = c.get('prisma') as any;
   try {
-    const syncCampus = c.env.KOLKATA_BOT_TOKEN && normalizedPlatform === 'android';
+    const syncCampus = Boolean(kolkataBotToken(c.env)) && normalizedPlatform === 'android';
     const previous = syncCampus
       ? await prisma.deviceToken.findUnique({ where: { token }, select: { userId: true } })
       : null;
@@ -117,7 +120,7 @@ router.post('/unregister', authMiddleware, async (c) => {
 
   const fcmCfg = getFcmCfg(c);
   if (isFcmConfigured(fcmCfg)) {
-    const topics = c.env.KOLKATA_BOT_TOKEN ? [ALL_USERS_TOPIC, DROP_TOPIC, KOLKATA_TOPIC, ...kolkataTopics] : [ALL_USERS_TOPIC, DROP_TOPIC];
+    const topics = kolkataBotToken(c.env) ? [ALL_USERS_TOPIC, DROP_TOPIC, KOLKATA_TOPIC, ...kolkataTopics] : [ALL_USERS_TOPIC, DROP_TOPIC];
     const results = await Promise.allSettled(topics.map((topic) => unsubscribeTokenFromTopic(fcmCfg, token, topic)));
     if (results.some((result) => result.status === 'rejected')) {
       logger.warn(`[${requestId}] Push topic cleanup failed`);
@@ -220,7 +223,11 @@ router.post('/broadcast', authMiddleware, adminAuthMiddleware, async (c) => {
       const data = { ...parsed.data.data, type: 'broadcast' };
       const payload = Object.fromEntries(Object.entries(data).filter(([, value]) => value != null)
         .map(([key, value]) => [key, typeof value === 'string' ? value : JSON.stringify(value)]));
-      c.executionCtx.waitUntil(sendToTopic(fcmCfg, ALL_USERS_TOPIC, { title: parsed.data.title, body: parsed.data.body }, payload)
+      c.executionCtx.waitUntil(sendToTopic(fcmCfg, ALL_USERS_TOPIC, {
+        title: parsed.data.title,
+        body: parsed.data.body,
+        image: pushImage(parsed.data.imageUrl) ?? ZYNVO_PUSH_LOGO,
+      }, payload)
         .catch((error) => logger.warn(`[${requestId}] Broadcast push failed`, { error: String(error) })));
     }
     return c.json(result, 200);

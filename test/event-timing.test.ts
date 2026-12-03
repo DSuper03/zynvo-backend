@@ -15,7 +15,7 @@ import events from '../src/worker/routes/events';
 afterEach(() => vi.useRealTimers());
 
 function setup(eventDates: Record<string, string> = {}) {
-  const create = vi.fn().mockResolvedValue({ uniquePassId: 'pass', paymentStatus: 'CONFIRMED' });
+  const create = vi.fn().mockResolvedValue({ uniquePassId: 'pass', paymentStatus: 'CONFIRMED', approvalStatus: 'approved' });
   const prisma = {
     event: {
       findUnique: vi.fn().mockResolvedValue({
@@ -24,10 +24,11 @@ function setup(eventDates: Record<string, string> = {}) {
       }),
       findMany: vi.fn().mockResolvedValue([]),
     },
-    user: { findUnique: vi.fn().mockResolvedValue(null) },
+    user: { findUnique: vi.fn().mockResolvedValue({ collegeName: 'College' }) },
     follow: { findMany: vi.fn().mockResolvedValue([]) },
-    userEvents: { findUnique: vi.fn().mockResolvedValue(null), create },
-    $transaction: vi.fn(async (run) => run({ userEvents: { create } })),
+    userEvents: { findUnique: vi.fn().mockResolvedValue(null), findMany: vi.fn().mockResolvedValue([]), create },
+    $queryRaw: vi.fn().mockResolvedValue([]),
+    $transaction: vi.fn(async (run) => run(prisma)),
   };
   const app = new Hono<HonoEnv>();
   app.use('*', async (c, next) => {

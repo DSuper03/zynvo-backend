@@ -88,10 +88,10 @@ describe('isDue', () => {
 describe('canAnswer', () => {
   const sentAt = ist('2026-11-25T20:00');
   const drop = { sentAt, closesAt: new Date(sentAt.getTime() + LIVE_MS) };
-  it('is open for 10 minutes plus a short grace', () => {
-    expect(canAnswer(drop, ist('2026-11-25T20:09'))).toBe(true);
+  it('is open for 30 minutes plus a short grace', () => {
+    expect(canAnswer(drop, ist('2026-11-25T20:29'))).toBe(true);
     expect(canAnswer(drop, new Date(drop.closesAt.getTime() + 20_000))).toBe(true);
-    expect(canAnswer(drop, ist('2026-11-25T20:11'))).toBe(false);
+    expect(canAnswer(drop, ist('2026-11-25T20:31'))).toBe(false);
     expect(canAnswer({ sentAt: null, closesAt: null }, sentAt)).toBe(false);
   });
 });
@@ -208,7 +208,7 @@ describe('campusDropTick', () => {
     expect(await campusDropTick({ prisma, kv, now: drop.sendAt, send })).toBe('sent');
     expect(send).toHaveBeenCalledTimes(1);
     expect(send.mock.calls[0]).toEqual([
-      { title: '🔴 The Drop is live · 10 min', body: drop.teaser },
+      { title: '🔴 The Drop is live · 30 min', body: drop.teaser },
       { type: 'campus_drop', dropId: drop.id, route: '/drop' },
     ]);
     expect(drop.closesAt.getTime() - drop.sentAt.getTime()).toBe(LIVE_MS);
