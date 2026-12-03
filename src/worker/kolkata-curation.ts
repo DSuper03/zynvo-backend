@@ -2,14 +2,13 @@ import { createPrismaClient } from './db';
 import type { CFEnv } from './types';
 import { listKccEvents, readKccEvent } from './kolkata-source';
 import { logger } from './logger';
-import { kolkataAreas, type KolkataArea } from './kolkata-areas';
+import type { KolkataArea } from './kolkata-areas';
 
 export const KOLKATA_TOPIC = 'kolkata_events';
 
 export function kolkataReviewButtons(id: string, area?: KolkataArea) {
-  const targets = area ? [area] : Object.keys(kolkataAreas) as KolkataArea[];
   return { inline_keyboard: [
-    ...targets.map((target) => [{ text: 'Approve for ' + kolkataAreas[target], callback_data: 'notify:' + id + ':' + target }]),
+    [{ text: 'Approve for all users', callback_data: 'notify:' + id + ':all' }],
     [{ text: 'Skip', callback_data: 'skip:' + id }],
   ] };
 }
@@ -31,6 +30,20 @@ export async function scanKolkataEvents(env: CFEnv) {
   if (!env.KOLKATA_BOT_TOKEN || !env.KOLKATA_REVIEWER_ID || !env.KOLKATA_WEBHOOK_SECRET) return;
   const prisma = createPrismaClient(env.DATABASE_URL);
   try {
+    // Re-review manually supplied spots as well as scraped listings after an
+    // audience change. A spot's old area approval must not become a broadcast.
+    const spots = await prisma.curatedKolkataEvent.findMany({
+      where: { id: { startsWith: 'spot-' }, reviewedAt: null, reviewMessageId: null, endsAt: { gt: new Date() } },
+      take: 3,
+    });
+    for (const spot of spots) {
+      const result = await kolkataTelegram(env, 'sendMessage', {
+        chat_id: env.KOLKATA_REVIEWER_ID,
+        text: [spot.title, spot.venue, spot.dateLabel, 'Audience: all users'].join('\n'),
+        reply_markup: kolkataReviewButtons(spot.id),
+      });
+      await prisma.curatedKolkataEvent.update({ where: { id: spot.id }, data: { reviewMessageId: result.message_id } });
+    }
     const listings = (await listKccEvents()).map((url) => ({
       url, id: 'kcc-' + new URL(url).pathname.split('/')[2],
     }));

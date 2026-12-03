@@ -16,7 +16,7 @@ import {
 import { broadcast } from '../utils/notification';
 import { DROP_TOPIC } from '../campus-drop/tick';
 import { KOLKATA_TOPIC } from '../kolkata-curation';
-import { campusArea, isKolkataArea, kolkataTopic, kolkataTopics } from '../kolkata-areas';
+import { kolkataTopics } from '../kolkata-areas';
 
 const router = new Hono<HonoEnv>();
 
@@ -73,17 +73,11 @@ router.post('/register', authMiddleware, async (c) => {
       };
       const syncKolkata = async () => {
         if (!syncCampus) return;
-        const subscription = await prisma.kolkataAlertSubscriber.findUnique({ where: { userId } });
-        if (!subscription && previous?.userId === userId) return;
-        const inferredArea = subscription && !subscription.area
-          ? campusArea((await prisma.user.findUnique({ where: { id: userId }, select: { collegeName: true } }))?.collegeName)
-          : null;
-        const area = isKolkataArea(subscription?.area) ? subscription.area : inferredArea;
-        const topic = area ? kolkataTopic(area) : null;
+        // City alerts use registered devices directly so existing users receive
+        // them without having to reopen the app or join a new topic.
         for (const stale of [KOLKATA_TOPIC, ...kolkataTopics]) {
-          if (stale !== topic) await unsubscribeTokenFromTopic(fcmCfg, token, stale);
+          await unsubscribeTokenFromTopic(fcmCfg, token, stale);
         }
-        if (topic) await subscribeTokenToTopic(fcmCfg, token, topic);
       };
       const results = await Promise.allSettled([
         subscribeTokenToTopic(fcmCfg, token, ALL_USERS_TOPIC), syncDrop(), syncKolkata(),

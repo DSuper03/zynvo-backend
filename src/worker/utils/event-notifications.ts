@@ -1,5 +1,4 @@
 import type { FcmConfig } from '../fcm';
-import { isFcmConfigured, sendToTopic } from '../fcm';
 import { logger } from '../logger';
 import { createNotification, sendToMany } from './notification';
 
@@ -63,46 +62,13 @@ export async function notifyCoreTeamOfEvent(prisma: any, fcm: FcmConfig, event: 
   } catch (error: any) { logger.error('Core team event notification failed', { error: error.message, eventId: event.id }); }
 }
 
-export async function notifyUsersOfPublicEvent(prisma: any, fcm: FcmConfig, event: { id: string; name: string; clubName: string }) {
-  const type = 'club_event';
-  const copy = {
-    title: `New from ${event.clubName}`,
-    body: `${event.clubName} is hosting ${event.name}.`,
-  };
-  const data = eventData(event.id);
-  const push = async () => {
-    if (!isFcmConfigured(fcm)) return;
-    await sendToTopic(fcm, 'all_users', copy, { type, ...data });
-  };
-  const inbox = async () => {
-    const batchSize = 500;
-    let afterId: string | undefined;
-    for (;;) {
-      const users: { id: string }[] = await prisma.user.findMany({
-        where: afterId === undefined ? undefined : { id: { gt: afterId } },
-        select: { id: true },
-        orderBy: { id: 'asc' },
-        take: batchSize,
-      });
-      await sendToMany(prisma, fcm, {
-        userIds: users.map(({ id }) => id),
-        type,
-        message: { ...copy, data },
-      });
-      if (users.length < batchSize) return;
-      afterId = users[users.length - 1].id;
-    }
-  };
-  const results = await Promise.allSettled([push(), inbox()]);
-  for (const [index, result] of results.entries()) {
-    if (result.status === 'rejected') {
-      logger.error('Public event notification failed', {
-        eventId: event.id,
-        channel: index === 0 ? 'push' : 'inbox',
-        error: String(result.reason),
-      });
-    }
-  }
+export async function notifyUsersOfPublicEvent(prisma: any, fcm: FcmConfig, event: { id: string; name: string; clubName: string; clubId: string }) {
+  const follows = await prisma.clubFollow.findMany({ where: { clubId: event.clubId }, select: { userId: true } });
+  await sendToMany(prisma, fcm, {
+    userIds: [...new Set<string>(follows.map((row: { userId: string }) => row.userId))],
+    type: 'club_event', push: true,
+    message: { title: `New from ${event.clubName}`, body: `${event.clubName} is hosting ${event.name}.`, data: eventData(event.id) },
+  });
 }
 
 export async function notifyEventDecision(prisma: any, fcm: FcmConfig, eventId: string, name: string, userId: string, accepted: boolean) {
@@ -116,10 +82,18 @@ export async function notifyEventDecision(prisma: any, fcm: FcmConfig, eventId: 
   });
 }
 
+async function publicEventFollowers(prisma: any, eventId: string): Promise<string[]> {
+  const event = await prisma.event.findUnique({ where: { id: eventId }, select: { clubId: true, coreTeamOnly: true } });
+  if (!event || event.coreTeamOnly) return [];
+  const follows = await prisma.clubFollow.findMany({ where: { clubId: event.clubId }, select: { userId: true } });
+  return follows.map((row: { userId: string }) => row.userId);
+}
+
 export async function notifyEventChanges(prisma: any, fcm: FcmConfig, eventId: string, name: string, change: EventChangeNotice) {
   try {
     const rows = await prisma.userEvents.findMany({ where: { eventId }, select: { userId: true } });
-    const userIds = [...new Set<string>(rows.map((row: { userId: string }) => row.userId))];
+    const followers = await publicEventFollowers(prisma, eventId);
+    const userIds = [...new Set<string>([...rows.map((row: { userId: string }) => row.userId), ...followers])];
     await sendToMany(prisma, fcm, {
       userIds,
       type: 'event_update',
@@ -151,7 +125,8 @@ const clip = (value: unknown, max = 180): string =>
 
 export async function notifyEventAnnouncement(prisma: any, fcm: FcmConfig, input: { eventId: string; eventName: string; title: string; body: string; authorId: string; userIds: string[] }) {
   try {
-    const userIds = [...new Set(input.userIds.filter((id) => !!id && id !== input.authorId))];
+    const followers = await publicEventFollowers(prisma, input.eventId);
+    const userIds = [...new Set([...input.userIds, ...followers])].filter((id) => !!id && id !== input.authorId);
     const detail = clip(input.body) || clip(input.title) || 'Open the event for the update.';
     await sendToMany(prisma, fcm, {
       userIds,
@@ -168,7 +143,8 @@ export async function notifyEventAnnouncement(prisma: any, fcm: FcmConfig, input
 
 export async function notifyClubAnnouncement(prisma: any, fcm: FcmConfig, input: { clubId: string; clubName: string; body: string; authorId: string; userIds: string[] }) {
   try {
-    const userIds = [...new Set(input.userIds.filter((id) => !!id && id !== input.authorId))];
+    const followers = await prisma.clubFollow.findMany({ where: { clubId: input.clubId }, select: { userId: true } });
+    const userIds = [...new Set<string>([...input.userIds, ...followers.map((row: { userId: string }) => row.userId)])].filter((id) => !!id && id !== input.authorId);
     await sendToMany(prisma, fcm, {
       userIds,
       type: 'club_announcement',

@@ -13,6 +13,29 @@ import type { FcmConfig } from '../fcm';
 
 const router = new Hono<HonoEnv>();
 
+router.get('/:id/follow', authMiddleware, async (c) => {
+  const prisma = c.get('prisma');
+  const clubId = c.req.param('id');
+  if (!await prisma.clubs.findUnique({ where: { id: clubId }, select: { id: true } })) return c.notFound();
+  const follow = await prisma.clubFollow.findUnique({ where: { userId_clubId: { userId: c.get('userId'), clubId } } });
+  return c.json({ following: !!follow });
+});
+
+router.put('/:id/follow', authMiddleware, async (c) => {
+  const body = await c.req.json().catch(() => null);
+  if (typeof body?.following !== 'boolean') return c.json({ msg: 'following must be a boolean' }, 400);
+  const prisma = c.get('prisma');
+  const clubId = c.req.param('id');
+  const userId = c.get('userId');
+  if (!await prisma.clubs.findUnique({ where: { id: clubId }, select: { id: true } })) return c.notFound();
+  if (body.following) {
+    await prisma.clubFollow.upsert({ where: { userId_clubId: { userId, clubId } }, create: { userId, clubId }, update: {} });
+  } else {
+    await prisma.clubFollow.deleteMany({ where: { userId, clubId } });
+  }
+  return c.json({ following: body.following });
+});
+
 const clubSelectBase = {
   id: true, name: true, collegeName: true, collegeStudentsOnly: true,
   description: true, type: true, profilePicUrl: true,
