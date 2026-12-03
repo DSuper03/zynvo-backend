@@ -24,7 +24,10 @@ vi.mock('../src/worker/fcm', async (importOriginal) => ({
   sendToTopic: mocks.push,
 }));
 
-const env = { ALERTS_KV: { get: mocks.get, put: mocks.put } } as unknown as CFEnv;
+const env = {
+  ALERTS_KV: { get: mocks.get, put: mocks.put },
+  HYPERDRIVE: { connectionString: 'postgres://hyperdrive/test' },
+} as unknown as CFEnv;
 
 beforeEach(() => {
   vi.resetAllMocks();

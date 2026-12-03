@@ -21,7 +21,10 @@ const event = {
   endsAt: new Date('2099-01-01'), reviewedAt: null, reviewMessageId: 12, fingerprint: 'abc',
 };
 const records = { findUnique: vi.fn(), updateMany: vi.fn(), findFirst: vi.fn(), findMany: vi.fn(), update: vi.fn() };
-const env = { KOLKATA_BOT_TOKEN: 'bot', KOLKATA_REVIEWER_ID: '1', KOLKATA_WEBHOOK_SECRET: 'secret' };
+const env = {
+  KOLKATA_BOT_TOKEN: 'bot', KOLKATA_REVIEWER_ID: '1', KOLKATA_WEBHOOK_SECRET: 'secret',
+  HYPERDRIVE: { connectionString: 'postgres://hyperdrive/test' },
+};
 
 function setup() {
   const app = new Hono();

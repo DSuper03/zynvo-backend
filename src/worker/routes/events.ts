@@ -6,7 +6,6 @@ import type { AppPrismaClient } from '../db';
 import type { HonoEnv } from '../types';
 import { authMiddleware, clubHeadAuthMiddleware, adminCoreAuthMiddleware, specificClubHeadAuthMiddleware, optionalUserId } from '../middleware/auth';
 import { generateRequestId, jsonError } from '../utils/response';
-import { cached } from '../cache';
 import { withRetry } from '../utils/retry';
 import { countTags, normalizeTag, parseTags } from '../eventTags';
 import { logger } from '../logger';
@@ -133,17 +132,16 @@ router.get('/all', async (c) => {
     if (user && !isPlaceholderCollege(user.collegeName)) {
       // Match the free-text spellings used by signup and event creation before
       // paginating, so a college event on a later page is still promoted.
-      const colleges = await prisma.event.findMany(cached(
-        { distinct: ['university' as const], select: { university: true } },
-        { ttl: 60, tags: ['events'] },
-      ));
+      const colleges = await prisma.event.findMany({
+        distinct: ['university' as const], select: { university: true },
+      });
       const matchingNames = colleges.map((event) => event.university).filter((name) => sameCollege(name, user.collegeName));
       if (matchingNames.length) {
         const ownCollege = { university: { in: matchingNames } };
         const otherColleges = { university: { notIn: matchingNames } };
         const [ownCount, totalData] = await Promise.all([
           prisma.event.count({ where: ownCollege }),
-          prisma.event.count(cached({}, { ttl: 60, tags: ['events'] })),
+          prisma.event.count(),
         ]);
         const ownTake = Math.max(0, Math.min(limit, ownCount - skip));
         const otherSkip = Math.max(0, skip - ownCount);
@@ -156,11 +154,11 @@ router.get('/all', async (c) => {
       }
     }
     const [response, totalData] = await Promise.all([
-      prisma.event.findMany(cached({
+      prisma.event.findMany({
         take: limit, skip, orderBy: { createdAt: 'desc' as const },
         select: { ...eventSelectBase, attendees: { select: { user: { select: { name: true } } } } },
-      }, { ttl: 60, tags: ['events'] })),
-      prisma.event.count(cached({}, { ttl: 60, tags: ['events'] })),
+      }),
+      prisma.event.count(),
     ]);
     // An empty page is a normal answer (no events yet / past the last page), not a 404.
     return c.json({ msg: response.length ? 'found' : 'No events found', response, totalPages: Math.ceil(totalData / limit) }, 200);
@@ -176,9 +174,7 @@ router.get('/event/:id', async (c) => {
   const eventId = c.req.param('id');
   const prisma = c.get('prisma');
   try {
-    const response = await prisma.event.findUnique(
-      cached({ where: { id: eventId }, select: eventSelectBase }, { ttl: 60, tags: ['events'] }),
-    );
+    const response = await prisma.event.findUnique({ where: { id: eventId }, select: eventSelectBase });
     if (!response) return jsonError(c, requestId, 'no such event', 404);
     return c.json({ msg: 'event found', response }, 200);
   } catch (err: any) {
@@ -295,13 +291,10 @@ router.get('/getSpeakers', async (c) => {
   if (!eventId) return jsonError(c, requestId, 'Event ID is required', 400);
   const prisma = c.get('prisma');
   try {
-    // Served from Accelerate's shared cache (cleared by any event write), so a
-    // busy events page doesn't hit the database — or Accelerate's own Worker,
-    // which answered "error code: 1102" (resource limits) under load — on every view.
-    const speakers = await withRetry(() => prisma.speakers.findMany(cached({
+    const speakers = await withRetry(() => prisma.speakers.findMany({
       where: { eventId },
       select: { id: true, profilePic: true, about: true, name: true, email: true, eventId: true },
-    }, { ttl: 60, tags: ['events'] })));
+    }));
     // No speakers yet is a normal state: 200 with an empty list (callers use `speakers || []`).
     return c.json({ msg: speakers.length ? 'speakers are there' : 'No speakers added for the event', speakers }, 200);
   } catch (err: any) {
@@ -630,10 +623,9 @@ router.get('/tags', async (c) => {
   const prefix = normalizeTag(c.req.query('q') ?? '');
   const prisma = c.get('prisma');
   try {
-    const rows = await prisma.event.findMany(cached(
-      { where: { tags: { isEmpty: false } }, select: { tags: true }, orderBy: { createdAt: 'desc' as const }, take: 1000 },
-      { ttl: 300, tags: ['events'] },
-    ));
+    const rows = await prisma.event.findMany({
+      where: { tags: { isEmpty: false } }, select: { tags: true }, orderBy: { createdAt: 'desc' as const }, take: 1000,
+    });
     const tags = countTags(rows, 1000)
       .filter((entry) => !prefix || entry.tag.startsWith(prefix))
       .slice(0, limit);
@@ -1615,8 +1607,8 @@ router.get('/participants/:eventId', authMiddleware, adminCoreAuthMiddleware, as
   const prisma = c.get('prisma');
   try {
     const format = c.req.query('format');
-    // Each query is a round trip to Accelerate, so independent ones run together
-    // (these three used to run one after another). The email export needs no questions.
+    // Independent queries run together (these three used to run one after
+    // another). The email export needs no questions.
     const [event, filters, customQuestions] = await Promise.all([
       prisma.event.findUnique({ where: { id: eventId }, select: { id: true, isPaid: true } }),
       attendeeFilters(prisma, eventId, (k) => c.req.query(k)),
@@ -1772,11 +1764,11 @@ router.get('/schedule/:eventId', async (c) => {
   const eventId = c.req.param('eventId');
   const prisma = c.get('prisma');
   try {
-    const days = await withRetry(() => prisma.scheduleDay.findMany(cached({
+    const days = await withRetry(() => prisma.scheduleDay.findMany({
       where: { eventId },
       include: { sessions: true },
       orderBy: { day: 'asc' as const },
-    }, { ttl: 60, tags: ['events'] })));
+    }));
     if (days.length === 0) {
       return c.json({ response: [{ id: 'default-day-1', day: 1, date: 'Day 1', name: 'Day 1', sessions: [] }] }, 200);
     }

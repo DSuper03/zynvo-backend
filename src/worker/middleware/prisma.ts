@@ -1,33 +1,27 @@
 /**
- * Middleware that lends this request a Prisma Accelerate client from the
- * isolate's pool (see db.ts) and returns it once the request — including its
- * waitUntil() background work — is finished. No persistent TCP pool: queries
- * are HTTP calls via Accelerate.
+ * Middleware that gives this request its own Prisma client over Hyperdrive
+ * and disconnects it once the request — including its waitUntil() background
+ * work — is finished.
  */
 import type { MiddlewareHandler } from 'hono';
 import type { HonoEnv } from '../types';
-import { acquirePrismaClient } from '../db';
-import { requestLogMatches } from '../logger';
+import { createPrismaClient } from '../db';
+import { logger } from '../logger';
 
-// What Workers throws when a request waits on a promise another, finished,
-// request created. A client that produced it is broken: never reuse it.
-const DEAD_PROMISE = /created by a request that has since ended|can never settle|handle_cross_request_promise_resolution/i;
+const disconnect = (prisma: ReturnType<typeof createPrismaClient>) =>
+  prisma.$disconnect().catch((err: any) => {
+    logger.warn('Prisma disconnect failed', { error: String(err?.message ?? err).slice(0, 200) });
+  });
 
 export const prismaMiddleware: MiddlewareHandler<HonoEnv> = async (c, next) => {
   // The health check never touches the database.
   if (c.req.path === '/health') return next();
 
-  const lease = await acquirePrismaClient(c.env.DATABASE_URL);
-  c.set('prisma', lease.client as any);
+  const prisma = createPrismaClient(c.env.HYPERDRIVE.connectionString);
+  c.set('prisma', prisma as any);
   try {
     await next();
   } finally {
-    // The error may have reached Hono's onError (c.error) or been caught by a
-    // route and only logged; check both.
-    if (DEAD_PROMISE.test(String(c.error?.message ?? '')) || requestLogMatches(DEAD_PROMISE)) {
-      lease.discard();
-    }
-
     let ctx: { waitUntil(p: Promise<unknown>): void } | undefined;
     try {
       ctx = c.executionCtx;
@@ -36,9 +30,9 @@ export const prismaMiddleware: MiddlewareHandler<HonoEnv> = async (c, next) => {
     }
     const pending = ((ctx as any)?.pendingWork as Promise<unknown>[] | undefined) ?? [];
     if (ctx && pending.length > 0) {
-      ctx.waitUntil(Promise.allSettled([...pending]).then(() => lease.release()));
+      ctx.waitUntil(Promise.allSettled([...pending]).then(() => disconnect(prisma)));
     } else {
-      lease.release();
+      await disconnect(prisma);
     }
   }
 };

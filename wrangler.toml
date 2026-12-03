@@ -3,17 +3,31 @@ main = "src/worker/index.ts"
 tsconfig = "tsconfig.worker.json"
 compatibility_date = "2024-12-01"
 compatibility_flags = ["nodejs_compat"]
-# DATABASE_URL, JWT_SECRET, SENDGRID_API_KEY etc. are set in the dashboard as
-# variables; without this every deploy (CLI or Git build) replaces them with
-# the [vars] below and the worker loses its database.
+# JWT_SECRET, SENDGRID_API_KEY etc. are set in the dashboard as variables;
+# without this every deploy (CLI or Git build) replaces them with the [vars]
+# below and the worker loses its secrets.
 keep_vars = true
 
 [secrets]
 required = ["FIREBASE_PROJECT_ID", "FIREBASE_CLIENT_EMAIL", "FIREBASE_PRIVATE_KEY"]
 
+# ── Database ──────────────────────────────────────────────────
+# Workers connect through Hyperdrive; the connection string comes from this
+# binding, never from a DATABASE_URL secret. Create each environment's config
+# with `wrangler hyperdrive create --caching-disabled` and replace the
+# placeholder ID. Hyperdrive answers SQL from cache by default; the API must
+# see its own writes, so caching stays off.
+#
+# For local `wrangler dev`, set
+# CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE instead of a config
+# (Hyperdrive IDs are not used locally).
+[[hyperdrive]]
+binding = "HYPERDRIVE"
+id = "00000000000000000000000000000000"
+
 # ── Non-secret config vars ────────────────────────────────────
-# Secrets (JWT_SECRET, DATABASE_URL, FIREBASE_*, CLERK_SECRET_KEY, ADMIN_EMAILS)
-# are stored via: npx wrangler secret put <KEY>
+# Secrets (JWT_SECRET, FIREBASE_*, CLERK_SECRET_KEY, ADMIN_EMAILS) are stored
+# via: npx wrangler secret put <KEY>
 # Never put secrets in this file.
 
 # ── Rate limiting ─────────────────────────────────────────────
@@ -54,10 +68,11 @@ PLAY_STORE_URL = "https://play.google.com/store/apps/details?id=com.zynvosocial.
 WELCOME_EMAIL_ENABLED = "true"
 NODE_ENV = "production"
 FE_URL = "https://www.zynvosocial.com"
+MAINTENANCE_MODE = "false"
 
 # ── Smart Placement (free) ────────────────────────────────────
-# Runs the worker near the database (Prisma Accelerate / Postgres) instead of
-# near each user, since most requests make several sequential DB calls.
+# Runs the worker near the database instead of near each user, since most
+# requests make several sequential DB calls.
 [placement]
 mode = "smart"
 
@@ -99,9 +114,17 @@ enabled = true
 [env.production]
 name = "zynvo-backend-worker"
 
+[[env.production.hyperdrive]]
+binding = "HYPERDRIVE"
+id = "00000000000000000000000000000000"
+
 
 [env.staging]
 name = "zynvo-backend-worker-staging"
+
+[[env.staging.hyperdrive]]
+binding = "HYPERDRIVE"
+id = "00000000000000000000000000000000"
 
 
 # Environment vars are not inherited from the top-level table.
@@ -115,6 +138,7 @@ PLAY_STORE_URL = "https://play.google.com/store/apps/details?id=com.zynvosocial.
 WELCOME_EMAIL_ENABLED = "true"
 NODE_ENV = "production"
 FE_URL = "https://www.zynvosocial.com"
+MAINTENANCE_MODE = "false"
 
 [env.staging.vars]
 ZEPTOMAIL_API_URL = "https://cpaas.zoho.in/v1.1/email"
@@ -125,3 +149,4 @@ PLAY_STORE_URL = "https://play.google.com/store/apps/details?id=com.zynvosocial.
 WELCOME_EMAIL_ENABLED = "true"
 NODE_ENV = "staging"
 FE_URL = "http://localhost:3000"
+MAINTENANCE_MODE = "false"
