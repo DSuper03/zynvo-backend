@@ -33,7 +33,7 @@ export async function runCampusDrop(env: CFEnv, now = new Date()): Promise<void>
   const kv = env.ALERTS_KV ?? null;
   if (kv && (await nothingToDo(kv, window.day, now))) return;
 
-  const prisma = createPrismaClient(env.DATABASE_URL);
+  const prisma = createPrismaClient(env.HYPERDRIVE.connectionString);
   try {
     const result = await campusDropTick({
       prisma,

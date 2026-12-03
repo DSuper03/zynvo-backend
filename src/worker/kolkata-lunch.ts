@@ -15,7 +15,7 @@ export async function deliverKolkataLunchAlerts(env: CFEnv, now = new Date()) {
     projectId: env.FIREBASE_PROJECT_ID, clientEmail: env.FIREBASE_CLIENT_EMAIL, privateKey: env.FIREBASE_PRIVATE_KEY,
   };
   if (!isFcmConfigured(fcm)) return;
-  const prisma = createPrismaClient(env.DATABASE_URL);
+  const prisma = createPrismaClient(env.HYPERDRIVE.connectionString);
   async function tellReviewer(text: string) {
     await kolkataTelegram(env, 'sendMessage', { chat_id: reviewChat, text }).catch(() => undefined);
   }

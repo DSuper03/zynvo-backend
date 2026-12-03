@@ -17,7 +17,7 @@ export async function backfillAllUsersTopic(env: CFEnv): Promise<void> {
   const cursor = await kv.get(CURSOR_KEY);
   if (cursor === 'done') return;
 
-  const prisma = createPrismaClient(env.DATABASE_URL);
+  const prisma = createPrismaClient(env.HYPERDRIVE.connectionString);
   try {
     const devices = await prisma.deviceToken.findMany({
       where: {

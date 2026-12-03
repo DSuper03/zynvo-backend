@@ -43,7 +43,7 @@ async function organizerIds(
 
 /** Once, when an event has just started and people are still waiting for approval. */
 export async function remindOrganizersOfPendingApprovals(env: CFEnv): Promise<void> {
-  const prisma = createPrismaClient(env.DATABASE_URL);
+  const prisma = createPrismaClient(env.HYPERDRIVE.connectionString);
   try {
     const rows = await prisma.userEvents.findMany({
       where: { approvalStatus: 'pending' },

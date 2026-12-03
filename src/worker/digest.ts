@@ -57,57 +57,61 @@ export async function buildDailyDigest(env: CFEnv): Promise<string> {
   const lines: string[] = ['📊 Zynvo daily report (last 24h)'];
 
   // The cron run is its own invocation: a dedicated client, nothing shared.
-  const prisma = createPrismaClient(env.DATABASE_URL);
-  let newUsers: { email: string; clerkId: string | null }[] = [];
+  const prisma = createPrismaClient(env.HYPERDRIVE.connectionString);
   try {
-    newUsers = await prisma.user.findMany({
-      where: { createdAt: { gte: new Date(since) } },
-      select: { email: true, clerkId: true },
-    });
-    lines.push(`👤 New accounts: ${newUsers.length}`);
-  } catch (err: any) {
-    lines.push(`👤 New accounts: unavailable (${String(err?.message ?? err).slice(0, 80)})`);
-  }
-
-  const clerkUsers = await clerkUsersSince(env, since).catch(() => null);
-  if (clerkUsers === null) {
-    lines.push('🔐 Clerk sign-ups: unavailable (Clerk API error)');
-  } else {
-    const emails = clerkUsers.map(primaryEmail).filter((e): e is string => !!e);
-    let stuck: string[] = [];
+    let newUsers: { email: string; clerkId: string | null }[] = [];
     try {
-      const found = await prisma.user.findMany({
-        where: { OR: [{ clerkId: { in: clerkUsers.map((u) => u.id) } }, { email: { in: emails } }] },
+      newUsers = await prisma.user.findMany({
+        where: { createdAt: { gte: new Date(since) } },
         select: { email: true, clerkId: true },
       });
-      const foundClerk = new Set(found.map((f) => f.clerkId).filter(Boolean));
-      const foundEmail = new Set(found.map((f) => f.email.toLowerCase()));
-      stuck = clerkUsers
-        .filter((u) => !foundClerk.has(u.id) && !foundEmail.has(primaryEmail(u) ?? ''))
-        .map((u) => primaryEmail(u) ?? u.id);
-    } catch {
-      // Leave stuck empty; the DB line above already reports the failure.
+      lines.push(`👤 New accounts: ${newUsers.length}`);
+    } catch (err: any) {
+      lines.push(`👤 New accounts: unavailable (${String(err?.message ?? err).slice(0, 80)})`);
     }
-    lines.push(`🔐 Clerk sign-ups: ${clerkUsers.length}`);
-    if (stuck.length) {
-      lines.push(`⚠️ Signed up in Clerk but no Zynvo account (couldn't finish): ${stuck.length}`);
-      for (const e of stuck.slice(0, 15)) lines.push(`   • ${e.includes('@') ? maskEmail(e) : e}`);
-      if (stuck.length > 15) lines.push(`   • …and ${stuck.length - 15} more`);
+
+    const clerkUsers = await clerkUsersSince(env, since).catch(() => null);
+    if (clerkUsers === null) {
+      lines.push('🔐 Clerk sign-ups: unavailable (Clerk API error)');
     } else {
-      lines.push('✅ Every Clerk sign-up has a Zynvo account');
+      const emails = clerkUsers.map(primaryEmail).filter((e): e is string => !!e);
+      let stuck: string[] = [];
+      try {
+        const found = await prisma.user.findMany({
+          where: { OR: [{ clerkId: { in: clerkUsers.map((u) => u.id) } }, { email: { in: emails } }] },
+          select: { email: true, clerkId: true },
+        });
+        const foundClerk = new Set(found.map((f) => f.clerkId).filter(Boolean));
+        const foundEmail = new Set(found.map((f) => f.email.toLowerCase()));
+        stuck = clerkUsers
+          .filter((u) => !foundClerk.has(u.id) && !foundEmail.has(primaryEmail(u) ?? ''))
+          .map((u) => primaryEmail(u) ?? u.id);
+      } catch {
+        // Leave stuck empty; the DB line above already reports the failure.
+      }
+      lines.push(`🔐 Clerk sign-ups: ${clerkUsers.length}`);
+      if (stuck.length) {
+        lines.push(`⚠️ Signed up in Clerk but no Zynvo account (couldn't finish): ${stuck.length}`);
+        for (const e of stuck.slice(0, 15)) lines.push(`   • ${e.includes('@') ? maskEmail(e) : e}`);
+        if (stuck.length > 15) lines.push(`   • …and ${stuck.length - 15} more`);
+      } else {
+        lines.push('✅ Every Clerk sign-up has a Zynvo account');
+      }
     }
-  }
 
-  const alerts = await recentAlerts(env, since).catch(() => []);
-  if (alerts.length === 0) {
-    lines.push('🟢 No alerts');
-  } else {
-    lines.push(`🚨 Alerts: ${alerts.length} distinct problem(s)`);
-    for (const a of alerts.slice(0, 10)) lines.push(`   • [${a.s}] ${a.t} (${a.c}×)`);
-    if (alerts.length > 10) lines.push(`   • …and ${alerts.length - 10} more`);
-  }
+    const alerts = await recentAlerts(env, since).catch(() => []);
+    if (alerts.length === 0) {
+      lines.push('🟢 No alerts');
+    } else {
+      lines.push(`🚨 Alerts: ${alerts.length} distinct problem(s)`);
+      for (const a of alerts.slice(0, 10)) lines.push(`   • [${a.s}] ${a.t} (${a.c}×)`);
+      if (alerts.length > 10) lines.push(`   • …and ${alerts.length - 10} more`);
+    }
 
-  return lines.join('\n');
+    return lines.join('\n');
+  } finally {
+    await prisma.$disconnect().catch(() => {});
+  }
 }
 
 export async function sendDailyDigest(env: CFEnv): Promise<boolean> {

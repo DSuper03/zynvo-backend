@@ -35,7 +35,7 @@ export async function scanKolkataEvents(env: CFEnv) {
   }
   // Without the webhook the review buttons do nothing, so fix it before sending.
   await ensureKolkataWebhook(env).catch(() => logger.warn('Kolkata review webhook could not be set'));
-  const prisma = createPrismaClient(env.DATABASE_URL);
+  const prisma = createPrismaClient(env.HYPERDRIVE.connectionString);
   try {
     // Re-review manually supplied spots as well as scraped listings after an
     // audience change. A spot's old area approval must not become a broadcast.

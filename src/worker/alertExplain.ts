@@ -60,26 +60,26 @@ const RULES: Rule[] = [
     fixable: 'yes',
   },
   {
-    // Before the Accelerate rules: that alert's text says "fetch failed" too, but
-    // here it is the website → backend hop, not the database.
+    // That alert's text says "fetch failed" too, but here it is the
+    // website → backend hop, not the database.
     test: /cannot reach the backend|Website cannot reach/i,
     what: 'The website couldn’t connect to the backend at all.',
     fix: 'Check that the worker is up; one-offs are usually network blips.',
     fixable: 'maybe',
   },
   {
-    // Prisma Accelerate runs on Cloudflare too; when it is overloaded Prisma wraps
-    // Cloudflare's bare "error code: 1102" (or 1101…) page as an "Invalid
-    // `prisma.x.y()` invocation". It carries no P-code and is not a schema problem.
+    // Cloudflare can wrap a bare "error code: 1102" (or 1101…) page as an
+    // "Invalid `prisma.x.y()` invocation". It carries no P-code and is not a
+    // schema problem.
     test: /Invalid `prisma[^`]*` invocation:[\s\S]*?error code: 1\d{3}\b/i,
-    what: 'The database service (Prisma Accelerate) ran out of capacity on Cloudflare (error 1102/1101) and refused the query, so this page failed for that visitor.',
-    fix: 'Partly — nothing in the Prisma schema needs changing. Read routes cache and retry once to ride it out; if it repeats across routes, check Prisma Accelerate limits and status.',
+    what: 'Cloudflare ran out of capacity (error 1102/1101) while handling the database query, so this page failed for that visitor.',
+    fix: 'Partly — nothing in the Prisma schema needs changing. Read routes retry once to ride it out; if it repeats across routes, check Hyperdrive and Worker limits.',
     fixable: 'maybe',
   },
   {
-    test: /P60\d\d|Accelerate|ECONNRESET|fetch failed|socket hang up|connection (reset|closed|refused)|ETIMEDOUT/i,
-    what: 'The database service (Prisma Accelerate) had a brief hiccup, so this request failed.',
-    fix: 'Usually no — it’s on Prisma’s side. Only worth acting on if it keeps repeating.',
+    test: /P60\d\d|ECONNRESET|fetch failed|socket hang up|connection (reset|closed|refused)|ETIMEDOUT/i,
+    what: 'The database connection had a brief hiccup, so this request failed.',
+    fix: 'Usually no — it’s a transient network or database-side problem. Only worth acting on if it keeps repeating.',
     fixable: 'no',
   },
   {
@@ -156,7 +156,7 @@ async function byAi(env: CFEnv, title: string, detail: string): Promise<Explanat
     'Reply with exactly two lines and nothing else:',
     'WHAT: <one or two short plain-English sentences: what happened and who was affected>',
     'FIX: <start with "Yes" (we can fix it in our code or config), "No" (outside our control, e.g. a provider outage) or "Maybe", then a dash and the concrete next step>',
-    'Facts: a bare "error code: 1xxx" inside a Prisma "invocation" error is a Cloudflare error from the database provider (Prisma Accelerate), not a schema or code bug. Only suggest schema or query changes when the details name a Prisma P-code or a validation message.',
+    'Facts: a bare "error code: 1xxx" inside a Prisma "invocation" error is a Cloudflare capacity error from the Worker or database connection layer, not a schema or code bug. Only suggest schema or query changes when the details name a Prisma P-code or a validation message.',
     '',
     `Alert: ${title}`,
     `Details: ${detail.slice(0, 1500)}`,

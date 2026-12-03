@@ -223,10 +223,9 @@ export const adminCoreAuthMiddleware: MiddlewareHandler<HonoEnv> = async (c, nex
   const prisma = c.get('prisma');
   const eventId = c.req.param('id') || c.req.param('eventId');
 
-  // Every query is an HTTP round trip to Accelerate, so the user lookup and the
-  // event + hosting club lookup (they don't depend on each other) run together:
-  // one round trip instead of three in a row. For site admins the event query is
-  // unused but costs no extra time.
+  // The user lookup and the event + hosting club lookup don't depend on each
+  // other, so they run together instead of one after another. For site admins
+  // the event query is unused but costs no extra wall time.
   const [user, event] = await Promise.all([
     prisma.user.findUnique({ where: { id: userId }, select: { email: true } }),
     eventId
