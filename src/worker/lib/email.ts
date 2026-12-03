@@ -34,7 +34,7 @@ export function createEmailSender(env: EmailEnv) {
           body: JSON.stringify({
             from: {
               address: env.MAIL_FROM || 'noreply@mail.zynvosocial.com',
-              name: env.MAIL_FROM_NAME || 'ZYNVO',
+              name: env.MAIL_FROM_NAME || 'ZynvoSocial',
             },
             to: [
               { email_address: { address: message.to, name: message.toName } },
@@ -45,7 +45,7 @@ export function createEmailSender(env: EmailEnv) {
                   message.replyTo ||
                   env.MAIL_REPLY_TO ||
                   'team@zynvosocial.com',
-                name: 'ZYNVO Team',
+                name: 'ZynvoSocial Team',
               },
             ],
             subject: message.subject,
