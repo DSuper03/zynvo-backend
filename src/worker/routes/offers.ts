@@ -197,8 +197,7 @@ router.put('/:offerId', authMiddleware, adminCoreAuthMiddleware, async (c) => {
   const prisma = c.get('prisma');
   const offer = await prisma.offer.findUnique({ where: { id: offerId } });
   if (!offer) return jsonError(c, requestId, 'Offer not found', 404);
-  const updateData = Object.fromEntries(Object.entries(parsed.data).map(([k, v]) => [k, v === null ? undefined : v]));
-  const updated = await prisma.offer.update({ where: { id: offerId }, data: updateData });
+  const updated = await prisma.offer.update({ where: { id: offerId }, data: parsed.data });
   return c.json({ msg: 'Offer updated', offer: updated }, 200);
 });
 
@@ -228,10 +227,7 @@ router.post('/admin/offer', authMiddleware, adminAuthMiddleware, async (c) => {
   const prisma = c.get('prisma');
   const brand = await prisma.brand.findUnique({ where: { id: parsed.data.brandId } });
   if (!brand) return jsonError(c, requestId, 'Brand ID not found', 404);
-  // Optional in the shared schema, but the column is required for new offers.
-  const { redemptionLink } = parsed.data;
-  if (!redemptionLink) return jsonError(c, requestId, 'redemptionLink is required', 400);
-  const offer = await prisma.offer.create({ data: { ...parsed.data, redemptionLink } });
+  const offer = await prisma.offer.create({ data: parsed.data });
   return c.json({ msg: 'Offer created successfully', offer }, 201);
 });
 

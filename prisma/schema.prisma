@@ -245,7 +245,6 @@ model event {
   customQuestions      EventCustomQuestion[]
   registrationAnswers  RegistrationAnswer[]
   eventQueue           eventQueue[]
-  desiredSponsors      String?
   tags                 String[]            @default([])
 
   @@index([clubId])
@@ -511,7 +510,7 @@ model Offer {
   eligibility        OfferEligibility @default(ALL_STUDENTS)
   eligibleColleges   String[]         @default([])
   eligibleBranches   String[]         @default([])
-  redemptionLink     String
+  redemptionLink     String?
   termsAndConditions String?
   isActive           Boolean          @default(true)
   startDate          DateTime         @default(now())

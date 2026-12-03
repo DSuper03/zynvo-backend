@@ -109,7 +109,7 @@ const eventSelectBase = {
   collegeStudentsOnly: true, contactEmail: true, contactPhone: true,
   participationFee: true, posterUrl: true, createdAt: true,
   link1: true, link2: true, link3: true, whatsappLink: true,
-  isPaid: true, qrCodeUrl: true, Fees: true, maxParticipants: true, acceptanceBased: true, coreTeamOnly: true, desiredSponsors: true, tags: true,
+  isPaid: true, qrCodeUrl: true, Fees: true, maxParticipants: true, acceptanceBased: true, coreTeamOnly: true, tags: true,
   _count: { select: { attendees: true } },
   customQuestions: { orderBy: { sortOrder: 'asc' as const } },
 } as const;
@@ -1110,7 +1110,7 @@ const UPDATABLE_EVENT_FIELDS = [
   'applicationStartDate', 'applicationEndDate', 'collegeStudentsOnly',
   'contactEmail', 'contactPhone', 'participationFee', 'posterUrl',
   'link1', 'link2', 'link3', 'whatsappLink', 'qrCodeUrl', 'maxParticipants',
-  'eventHeaderImage', 'Form', 'Fees', 'desiredSponsors', 'acceptanceBased', 'isPaid', 'coreTeamOnly',
+  'eventHeaderImage', 'Form', 'Fees', 'acceptanceBased', 'isPaid', 'coreTeamOnly',
 ];
 
 router.put('/event/:id', authMiddleware, specificClubHeadAuthMiddleware, async (c) => {
