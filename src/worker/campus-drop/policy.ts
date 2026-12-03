@@ -13,7 +13,7 @@ export const IST_OFFSET_MS = (5 * 60 + 30) * 60 * 1000;
 export const WINDOW_START_HOUR = 7;
 export const WINDOW_END_HOUR = 1; // next day
 
-export const LIVE_MINUTES = 10;
+export const LIVE_MINUTES = 30;
 export const LIVE_MS = LIVE_MINUTES * 60 * 1000;
 /** Answers sent a few seconds after closing still count (slow networks). */
 export const ANSWER_GRACE_MS = 30 * 1000;
