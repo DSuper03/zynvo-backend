@@ -7,7 +7,7 @@ export const kolkataAreas = {
 export type KolkataArea = keyof typeof kolkataAreas;
 
 export function isKolkataArea(value: unknown): value is KolkataArea {
-  return typeof value === 'string' && Object.hasOwn(kolkataAreas, value);
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(kolkataAreas, value);
 }
 
 export function campusArea(college: string | null | undefined): KolkataArea | null {
@@ -30,3 +30,4 @@ export function lunchWindow(now: Date) {
   const nextDay = local.toISOString().slice(0, 10);
   return { day, nextDay, open: hour === 13, startsAt: new Date(nextDay + 'T13:00:00+05:30') };
 }
+
