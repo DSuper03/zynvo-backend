@@ -6,6 +6,7 @@ import { isFcmConfigured } from '../fcm';
 import { kolkataReviewButtons, kolkataTelegram } from '../kolkata-curation';
 import { isKolkataArea, kolkataAreas, lunchWindow } from '../kolkata-areas';
 import { readKccEvent } from '../kolkata-source';
+import { isKolkataReviewer, kolkataBotToken, kolkataReviewChat, kolkataWebhookSecret } from '../kolkata-bot';
 
 const router = new Hono<HonoEnv>();
 const eventFields = {
@@ -24,15 +25,15 @@ router.get('/alerts', authMiddleware, (c) => c.json({ enabled: true, area: null 
 router.put('/alerts', authMiddleware, (c) => c.json({ msg: 'Update Zynvo: campus alert preferences have been removed.' }, 410));
 
 router.post('/telegram', async (c) => {
-  const secret = c.env.KOLKATA_WEBHOOK_SECRET;
-  if (!secret || !c.env.KOLKATA_BOT_TOKEN || c.req.header('X-Telegram-Bot-Api-Secret-Token') !== secret) {
+  const secret = await kolkataWebhookSecret(c.env);
+  if (!secret || !kolkataBotToken(c.env) || c.req.header('X-Telegram-Bot-Api-Secret-Token') !== secret) {
     return c.notFound();
   }
   const update = await c.req.json().catch(() => null);
   const query = update?.callback_query;
-  const reviewer = c.env.KOLKATA_REVIEWER_ID;
+  const reviewer = kolkataReviewChat(c.env);
   const message = update?.message;
-  if (reviewer && String(message?.from?.id) === reviewer && String(message?.chat?.id) === reviewer &&
+  if (reviewer && isKolkataReviewer(c.env, message?.chat?.id, message?.from?.id) &&
       typeof message.text === 'string' && message.text.startsWith('/spot ')) {
     const [area, title, venue, tip, extra] = message.text.slice(6).split('|').map((part: string) => part.trim());
     if (!isKolkataArea(area) || !title || !venue || !tip || extra || title.length > 80 || venue.length > 120 || tip.length > 110) {
@@ -60,7 +61,7 @@ router.post('/telegram', async (c) => {
     }
     return c.json({ ok: true });
   }
-  if (!reviewer || String(query?.from?.id) !== reviewer || String(query?.message?.chat?.id) !== reviewer ||
+  if (!reviewer || !isKolkataReviewer(c.env, query?.message?.chat?.id, query?.from?.id) ||
       typeof query.id !== 'string' || typeof query.data !== 'string') return c.json({ ok: true });
   if (/^publish:kcc-\d+$/.test(query.data)) {
     await kolkataTelegram(c.env, 'answerCallbackQuery', {

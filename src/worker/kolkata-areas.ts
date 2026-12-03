@@ -7,7 +7,7 @@ export const kolkataAreas = {
 export type KolkataArea = keyof typeof kolkataAreas;
 
 export function isKolkataArea(value: unknown): value is KolkataArea {
-  return typeof value === 'string' && Object.hasOwn(kolkataAreas, value);
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(kolkataAreas, value);
 }
 
 export function campusArea(college: string | null | undefined): KolkataArea | null {
