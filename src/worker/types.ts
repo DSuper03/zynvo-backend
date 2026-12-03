@@ -14,7 +14,10 @@ export type CFEnv = {
   MAIL_REPLY_TO?: string;
   PLAY_STORE_URL?: string;
   WELCOME_EMAIL_ENABLED?: string;
-  DATABASE_URL: string;
+  /** Cloudflare Hyperdrive binding (wrangler.toml [[hyperdrive]]). */
+  HYPERDRIVE: { connectionString: string };
+  /** 'true' pauses API writes, webhooks, and scheduled work during cutover. */
+  MAINTENANCE_MODE?: string;
   JWT_SECRET: string;
   FE_URL: string;
   ADMIN_EMAILS: string;

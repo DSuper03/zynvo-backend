@@ -3,7 +3,7 @@ import { z } from 'zod';
 import type { HonoEnv } from '../types';
 import { authMiddleware, optionalUserId } from '../middleware/auth';
 import { generateRequestId, jsonError } from '../utils/response';
-import { cached, memo } from '../cache';
+import { memo } from '../cache';
 import { logger } from '../logger';
 import { rateLimiter } from '../middleware/ratelimit';
 import { cleanCollegeName, collegeKey, isPlaceholderCollege, sameCollege } from '../utils/college';
@@ -219,15 +219,15 @@ router.get('/colleges', rateLimiter(30), async (c) => {
   const prisma = c.get('prisma') as any;
   try {
     // Signup suggestions change slowly: memo per isolate (no Prisma work at
-    // all on a hit), backed by Accelerate's shared cache.
+    // all on a hit).
     const colleges = await memo(`colleges:${q.toLowerCase()}`, 5 * 60 * 1000, async () => {
-      const rows: { collegeName: string; _count: { collegeName: number } }[] = await prisma.user.groupBy(cached({
+      const rows: { collegeName: string; _count: { collegeName: number } }[] = await prisma.user.groupBy({
         by: ['collegeName'],
         where: { collegeName: { contains: q, mode: 'insensitive' } },
         _count: { collegeName: true },
         orderBy: { _count: { collegeName: 'desc' } },
         take: 50,
-      }, { ttl: 300, tags: ['colleges'] }));
+      });
       const byKey = new Map<string, { name: string; count: number; best: number }>();
       for (const r of rows) {
         if (isPlaceholderCollege(r.collegeName)) continue;

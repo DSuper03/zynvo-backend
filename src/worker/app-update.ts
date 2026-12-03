@@ -77,7 +77,7 @@ export async function announceLiveAppUpdate(env: CFEnv): Promise<void> {
     return;
   }
 
-  const prisma = createPrismaClient(env.DATABASE_URL);
+  const prisma = createPrismaClient(env.HYPERDRIVE.connectionString);
   try {
     const already = await prisma.notification.findFirst({
       where: { type: 'app_update', data: { path: ['updateId'], equals: update.id } },

@@ -68,7 +68,7 @@ router.post('/clerk', async (c) => {
         for (const secret of [
           env.ZEPTOMAIL_TOKEN,
           env.CLERK_WEBHOOK_SECRET,
-          env.DATABASE_URL,
+          env.HYPERDRIVE?.connectionString,
         ]) {
           if (secret) detail = detail.split(secret).join('[REDACTED]');
         }

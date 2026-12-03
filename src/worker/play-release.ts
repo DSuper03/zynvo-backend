@@ -19,7 +19,7 @@ export async function announcePlayRelease(env: CFEnv, versionCode: number, versi
     body: `Version ${versionName} is rolling out on Google Play. Open Google Play to check for the update.`,
   };
   const data = { versionCode: String(versionCode), versionName };
-  const prisma = createPrismaClient(env.DATABASE_URL);
+  const prisma = createPrismaClient(env.HYPERDRIVE.connectionString);
   try {
     const pageSize = 400;
     let cursor: string | undefined;

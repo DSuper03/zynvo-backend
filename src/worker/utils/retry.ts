@@ -1,9 +1,9 @@
 /**
- * One quick retry for read queries that hit a transient Prisma Accelerate
- * failure. Accelerate runs on Cloudflare Workers too, and under load it can
- * answer a single query with a bare "error code: 1102" (resource limits) that
- * Prisma wraps as an "Invalid `prisma.x.y()` invocation"; the next attempt
- * normally succeeds. Only use it for idempotent reads.
+ * One quick retry for read queries that hit a transient database failure.
+ * Under load, Cloudflare can answer a single query with a bare "error code:
+ * 1102" (resource limits) that Prisma wraps as an "Invalid `prisma.x.y()`
+ * invocation"; the next attempt normally succeeds. Only use it for idempotent
+ * reads.
  */
 const TRANSIENT = /error code: 1\d{3}\b|P60\d\d|fetch failed|ECONNRESET|ETIMEDOUT|socket hang up/i;
 

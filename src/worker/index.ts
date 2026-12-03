@@ -11,7 +11,7 @@ import { logger as honoLogger } from 'hono/logger';
 import type { CFEnv, HonoEnv } from './types';
 import { prismaMiddleware } from './middleware/prisma';
 import { alertingMiddleware, normalizePath } from './middleware/alerting';
-import { invalidateOnWrite } from './cache';
+import { maintenanceMiddleware } from './maintenance';
 import { logger } from './logger';
 import { raiseAlert } from './alerts';
 import { sendDailyDigest } from './digest';
@@ -64,21 +64,14 @@ app.use('*', async (c, next) => {
 // ── Request logger ────────────────────────────────────────────
 app.use('*', honoLogger());
 
+// ── Maintenance gate (runs before alerts and the database) ────
+app.use('*', maintenanceMiddleware);
+
 // ── Telegram alerts for 5xx / logged errors ───────────────────
 app.use('*', alertingMiddleware);
 
-// ── Prisma client (shared per isolate) ────────────────────────
+// ── Prisma client (one per request, disconnected after work) ──
 app.use('*', prismaMiddleware);
-
-// ── Cache invalidation ────────────────────────────────────────
-// Successful writes clear the Accelerate cache tags their data feeds
-// (see cache.ts). Coarse on purpose: no write route can be missed.
-app.use('/api/v1/events/*', invalidateOnWrite(['events']));
-app.use('/api/v1/clubs/*', invalidateOnWrite(['clubs', 'events']));
-app.use('/api/v2/admin/*', invalidateOnWrite(['clubs', 'events']));
-app.use('/api/v1/user/joinClub/*', invalidateOnWrite(['clubs']));
-app.use('/api/v1/user/leaveClub/*', invalidateOnWrite(['clubs']));
-app.use('/api/v1/user/deleteAccount', invalidateOnWrite(['clubs', 'events']));
 
 // ── Health check ──────────────────────────────────────────────
 app.get('/health', (c) => c.json({ msg: 'good health', runtime: 'cloudflare-workers' }));
@@ -182,6 +175,10 @@ export default {
   // Daily digest stays on its 03:30 UTC cron. The hourly cron reminds organizers
   // and announces app updates. The every-minute cron only runs Campus Drop.
   async scheduled(event: ScheduledController, env: CFEnv, ctx: ExecutionContext) {
+    if (env.MAINTENANCE_MODE === 'true') {
+      logger.info('Scheduled work skipped during maintenance');
+      return;
+    }
     if (event.cron === '* * * * *') {
       ctx.waitUntil(deliverKolkataLunchAlerts(env).catch(() => logger.warn('Kolkata lunchtime queue failed')));
       ctx.waitUntil(
