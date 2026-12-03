@@ -14,6 +14,7 @@ import { collegeKey, sameCollege, isPlaceholderCollege } from '../utils/college'
 import { createNotification, sendToMany } from '../utils/notification';
 import { notifyCheckedIn, notifyUsersOfPublicEvent, notifyCoreTeamOfEvent, notifyEventAnnouncement, notifyEventCancelled, notifyEventChanges, notifyFollowersOfRegistration } from '../utils/event-notifications';
 import type { FcmConfig } from '../fcm';
+import { eventTime, isCalendarDate, registrationTimingError, validateEventDates } from '../utils/eventTime';
 
 const router = new Hono<HonoEnv>();
 
@@ -488,7 +489,7 @@ router.post('/event/:id/clone', authMiddleware, async (c) => {
   const input = z.object({ name: z.string().trim().min(1).max(180), start: day, end: day }).safeParse(await readJson(c));
   if (!input.success) return c.json({ msg: 'Enter a title and valid start and end dates (YYYY-MM-DD)' }, 400);
   const { name, start, end } = input.data;
-  if (start > end || eventTime(start, true)! < Date.now()) return c.json({ msg: 'Choose an upcoming date range' }, 400);
+  if (start > end || eventTime(start, 'end')! < Date.now()) return c.json({ msg: 'Choose an upcoming date range' }, 400);
   const prisma = c.get('prisma');
   const { event, manager } = await managesEventClub(prisma, eventId, c.get('userId'));
   if (!event) return c.json({ msg: 'Event not found' }, 404);
@@ -562,29 +563,18 @@ router.post('/event/:id/cancel', authMiddleware, async (c) => {
 
 router.post('/checkEventDates', async (c) => {
   const requestId = generateRequestId();
-  const { eventStartDate, eventEndDate, applicationStartDate, applicationEndDate } = await readJson(c);
+  const fields = (await readJson(c)) ?? {};
   const prisma = c.get('prisma');
   try {
+    const { start, end, errors, warnings } = validateEventDates(fields);
     const result: {
       isValid: boolean; errors: string[]; warnings: string[]; info: string[];
       sameDayEventsAllowed: boolean; existingEvents?: any[];
-    } = { isValid: true, errors: [], warnings: [], info: [], sameDayEventsAllowed: true };
+    } = { isValid: errors.length === 0, errors, warnings, info: [], sameDayEventsAllowed: true };
 
-    const now = new Date();
-    const startDate = eventStartDate ? new Date(eventStartDate) : null;
-    const endDate = eventEndDate ? new Date(eventEndDate) : null;
-    const appStartDate = applicationStartDate ? new Date(applicationStartDate) : null;
-    const appEndDate = applicationEndDate ? new Date(applicationEndDate) : null;
-
-    if (startDate && endDate) {
-      if (startDate > endDate) {
-        result.isValid = false;
-        result.errors.push('Event start date must be before event end date');
-      }
-      if (startDate < now) result.warnings.push('Event start date is in the past');
-
-      const s = startDate.toISOString();
-      const e = endDate.toISOString();
+    if (result.isValid && start !== null && end !== null) {
+      const s = isCalendarDate(fields.eventStartDate) ? fields.eventStartDate.trim() : new Date(start).toISOString();
+      const e = new Date(end - 1).toISOString();
       const existingEvents = await prisma.event.findMany({
         where: {
           OR: [
@@ -601,20 +591,6 @@ router.post('/checkEventDates', async (c) => {
         result.existingEvents = existingEvents;
         result.info.push(`${existingEvents.length} other event(s) exist during the same period. This does not prevent creating your event.`);
       }
-    }
-
-    if (appStartDate && appEndDate) {
-      if (appStartDate > appEndDate) {
-        result.isValid = false;
-        result.errors.push('Application start date must be before application end date');
-      }
-      if (appEndDate < now) result.warnings.push('Application end date is in the past');
-    }
-    if (appStartDate && startDate && appStartDate >= startDate) {
-      result.warnings.push('Application start date is on or after event start date');
-    }
-    if (appEndDate && startDate && appEndDate > startDate) {
-      result.warnings.push('Application end date is after event start date');
     }
 
     return c.json({ msg: 'Event dates validated', ...result }, 200);
@@ -725,15 +701,6 @@ router.get('/search', async (c) => {
 
 // ── POST /registerEvent ───────────────────────────────────────
 
-function eventTime(value: string | null, endOfDay = false) {
-  if (!value) return null;
-  const raw = /^\d{4}-\d{2}-\d{2}$/.test(value)
-    ? value + (endOfDay ? 'T23:59:59.999+05:30' : 'T00:00:00+05:30')
-    : value;
-  const time = Date.parse(raw);
-  return Number.isFinite(time) ? time : null;
-}
-
 async function lockEventRegistration(tx: Prisma.TransactionClient, eventId: string) {
   // Every seat mutation locks the same event row before counting or updating.
   await tx.$queryRaw`SELECT "id" FROM "event" WHERE "id" = ${eventId} FOR UPDATE`;
@@ -744,8 +711,8 @@ async function lockEventRegistration(tx: Prisma.TransactionClient, eventId: stri
 }
 
 function eventHasEnded(event: { endDate: string | null }) {
-  const end = eventTime(event.endDate, true);
-  return end !== null && end < Date.now();
+  const end = eventTime(event.endDate, 'end');
+  return end !== null && end <= Date.now();
 }
 
 type SeatEvent = Pick<Prisma.eventGetPayload<Record<string, never>>, 'id' | 'EventName' | 'maxParticipants' | 'endDate' | 'isPaid' | 'acceptanceBased' | 'autoApproveSameCollege' | 'university' | 'applicationStatus'>;
@@ -838,13 +805,8 @@ async function registerEvent(c: Context<HonoEnv>, body: any, legacy = false) {
       if (event.coreTeamOnly && !(await isEventClubCoreMember(tx, event.clubId, userId))) {
         return { error: 'This event is restricted to the hosting club core team', status: 403 } as const;
       }
-      const now = Date.now();
-      const closes = eventTime(event.applicationEndDate, true);
-      const opens = eventTime(event.applicationStartDate);
-      if (eventHasEnded(event) || (event.applicationStatus && event.applicationStatus.toLowerCase() !== 'open')
-        || (closes !== null && now > closes) || (opens !== null && now < opens)) {
-        return { error: 'Registration is closed for this event', status: 400 } as const;
-      }
+      const timingError = registrationTimingError(event);
+      if (timingError) return { error: timingError, status: 400 } as const;
       const user = await tx.user.findUnique({ where: { id: userId }, select: { collegeName: true } });
       if (!user) return { error: 'User not found', status: 404 } as const;
       if (event.collegeStudentsOnly && !sameCollege(event.university, user.collegeName)) {
@@ -1553,7 +1515,7 @@ router.get('/my-upcoming-reminders', authMiddleware, async (c) => {
     select: { event: { select: { id: true, EventName: true, startDate: true, Venue: true } } },
   });
   const events = registrations.flatMap(({ event }) => {
-    const start = eventTime(event.startDate);
+    const start = eventTime(event.startDate, 'start');
     return start !== null && start > now ? [{
       eventId: event.id, eventName: event.EventName, startDate: new Date(start).toISOString(), venue: event.Venue,
     }] : [];
