@@ -14,6 +14,7 @@ import { createNotification, sendToMany } from '../utils/notification';
 import { notifyCheckedIn, notifyUsersOfPublicEvent, notifyCoreTeamOfEvent, notifyEventAnnouncement, notifyEventCancelled, notifyEventChanges, notifyFollowersOfRegistration } from '../utils/event-notifications';
 import type { FcmConfig } from '../fcm';
 import { eventTime, isCalendarDate, registrationTimingError, validateEventDates } from '../utils/eventTime';
+import { acceptsRegistrationReminders } from '../registration-reminders';
 
 const router = new Hono<HonoEnv>();
 
@@ -177,6 +178,70 @@ router.get('/event/:id', async (c) => {
     const response = await prisma.event.findUnique({ where: { id: eventId }, select: eventSelectBase });
     if (!response) return jsonError(c, requestId, 'no such event', 404);
     return c.json({ msg: 'event found', response }, 200);
+  } catch (err: any) {
+    return jsonError(c, requestId, 'Internal Server error', 500, err);
+  }
+});
+
+// ── "Notify me" when registration opens ─────────────────────
+
+const reminderEventSelect = {
+  id: true, EventName: true, endDate: true, applicationStatus: true,
+  applicationStartDate: true, applicationEndDate: true,
+} as const;
+
+router.get('/event/:id/reminder', async (c) => {
+  const requestId = generateRequestId();
+  const eventId = c.req.param('id');
+  const prisma = c.get('prisma');
+  try {
+    const event = await prisma.event.findUnique({ where: { id: eventId }, select: reminderEventSelect });
+    if (!event) return jsonError(c, requestId, 'no such event', 404);
+    const userId = await optionalUserId(c);
+    const [count, mine] = await Promise.all([
+      prisma.eventRegistrationReminder.count({ where: { eventId } }),
+      userId
+        ? prisma.eventRegistrationReminder.findUnique({ where: { userId_eventId: { userId, eventId } }, select: { userId: true } })
+        : null,
+    ]);
+    return c.json({ available: acceptsRegistrationReminders(event), subscribed: Boolean(mine), count }, 200);
+  } catch (err: any) {
+    return jsonError(c, requestId, 'Internal Server error', 500, err);
+  }
+});
+
+router.post('/event/:id/reminder', authMiddleware, async (c) => {
+  const requestId = generateRequestId();
+  const eventId = c.req.param('id');
+  const userId = c.get('userId');
+  const prisma = c.get('prisma');
+  try {
+    const event = await prisma.event.findUnique({ where: { id: eventId }, select: reminderEventSelect });
+    if (!event) return jsonError(c, requestId, 'no such event', 404);
+    if (!acceptsRegistrationReminders(event)) {
+      return jsonError(c, requestId, 'Registration is not opening later for this event', 400);
+    }
+    await prisma.eventRegistrationReminder.upsert({
+      where: { userId_eventId: { userId, eventId } },
+      create: { userId, eventId },
+      update: { notifiedAt: null },
+    });
+    const count = await prisma.eventRegistrationReminder.count({ where: { eventId } });
+    return c.json({ subscribed: true, count }, 200);
+  } catch (err: any) {
+    return jsonError(c, requestId, 'Internal Server error', 500, err);
+  }
+});
+
+router.delete('/event/:id/reminder', authMiddleware, async (c) => {
+  const requestId = generateRequestId();
+  const eventId = c.req.param('id');
+  const userId = c.get('userId');
+  const prisma = c.get('prisma');
+  try {
+    await prisma.eventRegistrationReminder.deleteMany({ where: { userId, eventId } });
+    const count = await prisma.eventRegistrationReminder.count({ where: { eventId } });
+    return c.json({ subscribed: false, count }, 200);
   } catch (err: any) {
     return jsonError(c, requestId, 'Internal Server error', 500, err);
   }
