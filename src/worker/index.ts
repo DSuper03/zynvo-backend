@@ -22,6 +22,7 @@ import { deliverKolkataLunchAlerts } from './kolkata-lunch';
 import { announceLiveAppUpdate } from './app-update';
 import { runCampusDrop } from './campus-drop/run';
 import { backfillAllUsersTopic } from './push-topic-backfill';
+import { sendRegistrationOpenReminders } from './registration-reminders';
 
 // ── Route imports ─────────────────────────────────────────────
 import authRouter from './routes/auth';
@@ -173,7 +174,8 @@ export default {
     }
   },
   // Daily digest stays on its 03:30 UTC cron. The hourly cron reminds organizers
-  // and announces app updates. The every-minute cron only runs Campus Drop.
+  // and announces app updates. The every-minute cron runs Campus Drop, lunch
+  // alerts and "registration is open" reminders.
   async scheduled(event: ScheduledController, env: CFEnv, ctx: ExecutionContext) {
     if (env.MAINTENANCE_MODE === 'true') {
       logger.info('Scheduled work skipped during maintenance');
@@ -181,6 +183,11 @@ export default {
     }
     if (event.cron === '* * * * *') {
       ctx.waitUntil(deliverKolkataLunchAlerts(env).catch(() => logger.warn('Kolkata lunchtime queue failed')));
+      ctx.waitUntil(
+        sendRegistrationOpenReminders(env).catch((err: any) =>
+          logger.error('Registration open reminders failed', { error: String(err?.message ?? err) }),
+        ),
+      );
       ctx.waitUntil(
         runCampusDrop(env).catch((err: any) =>
           raiseAlert(env, {
