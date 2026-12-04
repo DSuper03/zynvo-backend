@@ -23,7 +23,7 @@ required = ["FIREBASE_PROJECT_ID", "FIREBASE_CLIENT_EMAIL", "FIREBASE_PRIVATE_KE
 # (Hyperdrive IDs are not used locally).
 [[hyperdrive]]
 binding = "HYPERDRIVE"
-id = "00000000000000000000000000000000"
+id = "d3bf98caff8d4a0d947d08e8a070e320"
 
 # ── Non-secret config vars ────────────────────────────────────
 # Secrets (JWT_SECRET, FIREBASE_*, CLERK_SECRET_KEY, ADMIN_EMAILS) are stored
@@ -116,7 +116,7 @@ name = "zynvo-backend-worker"
 
 [[env.production.hyperdrive]]
 binding = "HYPERDRIVE"
-id = "00000000000000000000000000000000"
+id = "d3bf98caff8d4a0d947d08e8a070e320"
 
 
 [env.staging]
