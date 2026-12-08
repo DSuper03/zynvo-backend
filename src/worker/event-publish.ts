@@ -7,9 +7,12 @@ import { notifyCoreTeamOfEvent, notifyUsersOfPublicEvent } from './utils/event-n
 
 const MAX_SCHEDULE_MS = 180 * 86_400_000;
 
-/** Prisma filter for events everyone can see: not scheduled, or past their publish time. */
+/** Prisma filter for events everyone can see: published and not scheduled. */
 export const publishedWhere = (now = new Date()) => ({
-  OR: [{ publishAt: null }, { publishAt: { lte: now } }],
+  AND: [
+    { applicationStatus: { not: 'draft' } },
+    { OR: [{ publishAt: null }, { publishAt: { lte: now } }] },
+  ],
 });
 
 /** True while the event is waiting to go live. */

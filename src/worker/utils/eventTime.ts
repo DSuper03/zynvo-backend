@@ -22,12 +22,12 @@ export function eventTime(value: string | Date | null | undefined, boundary: "st
 }
 
 export function registrationTimingError(
-  event: { endDate?: string | null; applicationStartDate?: string | null; applicationEndDate?: string | null; applicationStatus?: string | null },
+  event: { startDate?: string | null; endDate?: string | null; applicationStartDate?: string | null; applicationEndDate?: string | null; applicationStatus?: string | null },
   now = Date.now(),
 ): string | null {
   const eventEnd = eventTime(event.endDate, "end");
-  const deadline = eventTime(event.applicationEndDate, "end");
   if (eventEnd !== null && now >= eventEnd) return "This event has ended";
+  const deadline = eventTime(event.applicationEndDate, "end");
   if ((event.applicationStatus && event.applicationStatus.toLowerCase() !== "open") ||
       (deadline !== null && now >= deadline)) return "Registration is closed for this event";
   const opens = eventTime(event.applicationStartDate, "start");
