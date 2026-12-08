@@ -27,8 +27,6 @@ export function registrationTimingError(
 ): string | null {
   const eventEnd = eventTime(event.endDate, "end");
   if (eventEnd !== null && now >= eventEnd) return "This event has ended";
-  const eventStart = eventTime(event.startDate, "start");
-  if (eventStart !== null && now >= eventStart) return "Registration is closed for this event";
   const deadline = eventTime(event.applicationEndDate, "end");
   if ((event.applicationStatus && event.applicationStatus.toLowerCase() !== "open") ||
       (deadline !== null && now >= deadline)) return "Registration is closed for this event";

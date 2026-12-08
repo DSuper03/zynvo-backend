@@ -652,7 +652,6 @@ router.put('/event/:id/registration-state', authMiddleware, async (c) => {
   const result = await prisma.$transaction(async (tx) => {
     const current = await lockEventRegistration(tx, eventId);
     if (!current || current.applicationStatus === 'cancelled' || current.applicationStatus === 'draft' || eventHasEnded(current)) return null;
-    if (input.data.open && (current.applicationStatus === 'draft' || (eventTime(current.startDate, 'start') !== null && eventTime(current.startDate, 'start')! <= Date.now()))) return null;
     const applicationStatus = input.data.open ? 'open' : 'closed';
     await tx.event.update({ where: { id: eventId }, data: { applicationStatus } });
     return applicationStatus;
