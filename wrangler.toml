@@ -8,6 +8,12 @@ compatibility_flags = ["nodejs_compat"]
 # below and the worker loses its secrets.
 keep_vars = true
 
+# Every deploy regenerates the Prisma client from prisma/schema.prisma, so a
+# schema change can never ship with a stale client, whatever build command the
+# Cloudflare dashboard has.
+[build]
+command = "npx prisma generate"
+
 [secrets]
 required = ["FIREBASE_PROJECT_ID", "FIREBASE_CLIENT_EMAIL", "FIREBASE_PRIVATE_KEY"]
 
