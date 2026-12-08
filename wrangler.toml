@@ -1,4 +1,7 @@
 name = "zynvo-backend-worker"
+# The backend lives on the anirbanghosh060 Cloudflare account. Pinning it here
+# stops a deploy from a different wrangler login landing on the wrong account.
+account_id = "b1808a3115c408a0114d3e8a0c2df26f"
 main = "src/worker/index.ts"
 tsconfig = "tsconfig.worker.json"
 compatibility_date = "2024-12-01"
@@ -7,6 +10,12 @@ compatibility_flags = ["nodejs_compat"]
 # without this every deploy (CLI or Git build) replaces them with the [vars]
 # below and the worker loses its secrets.
 keep_vars = true
+
+# Every deploy regenerates the Prisma client from prisma/schema.prisma, so a
+# schema change can never ship with a stale client, whatever build command the
+# Cloudflare dashboard has.
+[build]
+command = "npx prisma generate"
 
 [secrets]
 required = ["FIREBASE_PROJECT_ID", "FIREBASE_CLIENT_EMAIL", "FIREBASE_PRIVATE_KEY"]

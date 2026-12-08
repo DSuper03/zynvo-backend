@@ -9,6 +9,7 @@ datasource db {
 
 model User {
   clubFollows ClubFollow[]
+  registrationReminders EventRegistrationReminder[]
   eventCoHosts EventCoHost[]
   kolkataAlertSubscription KolkataAlertSubscriber?
   id            String         @id @default(cuid())
@@ -247,13 +248,17 @@ model event {
   judges               judges[]
   speakers             speakers[]
   attendees            userEvents[]
+  registrationReminders EventRegistrationReminder[]
   customQuestions      EventCustomQuestion[]
   registrationAnswers  RegistrationAnswer[]
   eventQueue           eventQueue[]
   desiredSponsors      String?
   tags                 String[]            @default([])
+  /// While in the future the event is hidden from everyone but its organisers.
+  publishAt            DateTime?
 
   @@index([clubId])
+  @@index([publishAt])
   @@index([EventType])
   @@index([EventMode])
   @@index([university])
@@ -741,6 +746,19 @@ model KolkataAlertSubscriber {
   area   String?
   userId String @id
   user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+/// "Notify me" on an event whose registration has not opened yet.
+model EventRegistrationReminder {
+  userId     String
+  eventId    String
+  createdAt  DateTime  @default(now())
+  notifiedAt DateTime?
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  event      event     @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  @@id([userId, eventId])
+  @@index([eventId, notifiedAt])
+  @@index([notifiedAt])
 }
 
 model ClubFollow {

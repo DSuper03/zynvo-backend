@@ -11,9 +11,11 @@ import { countTags, normalizeTag, parseTags } from '../eventTags';
 import { logger } from '../logger';
 import { collegeKey, sameCollege, isPlaceholderCollege } from '../utils/college';
 import { createNotification, sendToMany } from '../utils/notification';
-import { notifyCheckedIn, notifyUsersOfPublicEvent, notifyCoreTeamOfEvent, notifyEventAnnouncement, notifyEventCancelled, notifyEventChanges, notifyFollowersOfRegistration } from '../utils/event-notifications';
+import { notifyCheckedIn, notifyEventAnnouncement, notifyEventCancelled, notifyEventChanges, notifyFollowersOfRegistration } from '../utils/event-notifications';
 import type { FcmConfig } from '../fcm';
 import { eventTime, isCalendarDate, registrationTimingError, validateEventDates } from '../utils/eventTime';
+import { acceptsRegistrationReminders } from '../registration-reminders';
+import { announceNewEvent, isScheduled, parsePublishAt, publishEvent, publishedWhere } from '../event-publish';
 
 const router = new Hono<HonoEnv>();
 
@@ -92,6 +94,7 @@ const EventSchema = z.object({
   qrCodeUrl: z.string().optional(), paymentQRCode: z.string().optional(),
   tagline: z.string().optional(), applicationStartDate: z.string().optional(),
   applicationEndDate: z.string().optional(),
+  publishAt: z.string().nullable().optional(),
   maxParticipants: z.union([z.number(), z.string()]).optional().nullable(),
   coreTeamOnly: z.boolean().optional(),
   tags: z.union([z.array(z.string()), z.string()]).optional(),
@@ -113,7 +116,7 @@ const eventSelectBase = {
   collegeStudentsOnly: true, contactEmail: true, contactPhone: true,
   participationFee: true, posterUrl: true, createdAt: true,
   link1: true, link2: true, link3: true, whatsappLink: true,
-  isPaid: true, qrCodeUrl: true, Fees: true, maxParticipants: true, acceptanceBased: true, autoApproveSameCollege: true, coreTeamOnly: true, desiredSponsors: true, tags: true,
+  isPaid: true, qrCodeUrl: true, Fees: true, maxParticipants: true, acceptanceBased: true, autoApproveSameCollege: true, coreTeamOnly: true, desiredSponsors: true, tags: true, publishAt: true,
   _count: { select: { attendees: { where: { approvalStatus: { in: ['approved', 'pending'] } } } } },
   customQuestions: { orderBy: { sortOrder: 'asc' as const } },
 } satisfies Prisma.eventSelect;
@@ -127,21 +130,22 @@ router.get('/all', async (c) => {
   const skip = (page - 1) * limit;
   const prisma = c.get('prisma');
   try {
+    const visible = publishedWhere();
     const userId = await optionalUserId(c);
     const user = userId ? await prisma.user.findUnique({ where: { id: userId }, select: { collegeName: true } }) : null;
     if (user && !isPlaceholderCollege(user.collegeName)) {
       // Match the free-text spellings used by signup and event creation before
       // paginating, so a college event on a later page is still promoted.
       const colleges = await prisma.event.findMany({
-        distinct: ['university' as const], select: { university: true },
+        where: visible, distinct: ['university' as const], select: { university: true },
       });
       const matchingNames = colleges.map((event) => event.university).filter((name) => sameCollege(name, user.collegeName));
       if (matchingNames.length) {
-        const ownCollege = { university: { in: matchingNames } };
-        const otherColleges = { university: { notIn: matchingNames } };
+        const ownCollege = { AND: [visible, { university: { in: matchingNames } }] };
+        const otherColleges = { AND: [visible, { university: { notIn: matchingNames } }] };
         const [ownCount, totalData] = await Promise.all([
           prisma.event.count({ where: ownCollege }),
-          prisma.event.count(),
+          prisma.event.count({ where: visible }),
         ]);
         const ownTake = Math.max(0, Math.min(limit, ownCount - skip));
         const otherSkip = Math.max(0, skip - ownCount);
@@ -155,10 +159,10 @@ router.get('/all', async (c) => {
     }
     const [response, totalData] = await Promise.all([
       prisma.event.findMany({
-        take: limit, skip, orderBy: { createdAt: 'desc' as const },
+        where: visible, take: limit, skip, orderBy: { createdAt: 'desc' as const },
         select: { ...eventSelectBase, attendees: { select: { user: { select: { name: true } } } } },
       }),
-      prisma.event.count(),
+      prisma.event.count({ where: visible }),
     ]);
     // An empty page is a normal answer (no events yet / past the last page), not a 404.
     return c.json({ msg: response.length ? 'found' : 'No events found', response, totalPages: Math.ceil(totalData / limit) }, 200);
@@ -174,9 +178,81 @@ router.get('/event/:id', async (c) => {
   const eventId = c.req.param('id');
   const prisma = c.get('prisma');
   try {
-    const response = await prisma.event.findUnique({ where: { id: eventId }, select: eventSelectBase });
+    const response = await prisma.event.findUnique({ where: { id: eventId }, select: { ...eventSelectBase, createdById: true } });
     if (!response) return jsonError(c, requestId, 'no such event', 404);
-    return c.json({ msg: 'event found', response }, 200);
+    if (isScheduled(response)) {
+      // Only the people running a scheduled event can see it before it goes live.
+      const userId = await optionalUserId(c);
+      const organiser = userId && (response.createdById === userId || (await managesEventClub(prisma, eventId, userId)).allowed);
+      // `scheduled` lets the website show a sign-in gate instead of a hard 404.
+      if (!organiser) return c.json({ msg: 'This event is not live yet', scheduled: true }, 404);
+    }
+    const { createdById: _creator, ...event } = response;
+    return c.json({ msg: 'event found', response: event }, 200);
+  } catch (err: any) {
+    return jsonError(c, requestId, 'Internal Server error', 500, err);
+  }
+});
+
+// ── "Notify me" when registration opens ─────────────────────
+
+const reminderEventSelect = {
+  id: true, EventName: true, endDate: true, applicationStatus: true,
+  applicationStartDate: true, applicationEndDate: true, publishAt: true,
+} as const;
+
+router.get('/event/:id/reminder', async (c) => {
+  const requestId = generateRequestId();
+  const eventId = c.req.param('id');
+  const prisma = c.get('prisma');
+  try {
+    const event = await prisma.event.findUnique({ where: { id: eventId }, select: reminderEventSelect });
+    if (!event) return jsonError(c, requestId, 'no such event', 404);
+    const userId = await optionalUserId(c);
+    const [count, mine] = await Promise.all([
+      prisma.eventRegistrationReminder.count({ where: { eventId } }),
+      userId
+        ? prisma.eventRegistrationReminder.findUnique({ where: { userId_eventId: { userId, eventId } }, select: { userId: true } })
+        : null,
+    ]);
+    return c.json({ available: acceptsRegistrationReminders(event), subscribed: Boolean(mine), count }, 200);
+  } catch (err: any) {
+    return jsonError(c, requestId, 'Internal Server error', 500, err);
+  }
+});
+
+router.post('/event/:id/reminder', authMiddleware, async (c) => {
+  const requestId = generateRequestId();
+  const eventId = c.req.param('id');
+  const userId = c.get('userId');
+  const prisma = c.get('prisma');
+  try {
+    const event = await prisma.event.findUnique({ where: { id: eventId }, select: reminderEventSelect });
+    if (!event || isScheduled(event)) return jsonError(c, requestId, 'no such event', 404);
+    if (!acceptsRegistrationReminders(event)) {
+      return jsonError(c, requestId, 'Registration is not opening later for this event', 400);
+    }
+    await prisma.eventRegistrationReminder.upsert({
+      where: { userId_eventId: { userId, eventId } },
+      create: { userId, eventId },
+      update: { notifiedAt: null },
+    });
+    const count = await prisma.eventRegistrationReminder.count({ where: { eventId } });
+    return c.json({ subscribed: true, count }, 200);
+  } catch (err: any) {
+    return jsonError(c, requestId, 'Internal Server error', 500, err);
+  }
+});
+
+router.delete('/event/:id/reminder', authMiddleware, async (c) => {
+  const requestId = generateRequestId();
+  const eventId = c.req.param('id');
+  const userId = c.get('userId');
+  const prisma = c.get('prisma');
+  try {
+    await prisma.eventRegistrationReminder.deleteMany({ where: { userId, eventId } });
+    const count = await prisma.eventRegistrationReminder.count({ where: { eventId } });
+    return c.json({ subscribed: false, count }, 200);
   } catch (err: any) {
     return jsonError(c, requestId, 'Internal Server error', 500, err);
   }
@@ -205,6 +281,9 @@ router.post('/event', authMiddleware, clubHeadAuthMiddleware, async (c) => {
 
   const tagResult = parseTags(parsedData.data.tags);
   if (!tagResult.ok) return jsonError(c, requestId, tagResult.msg, 400);
+
+  const schedule = parsePublishAt(parsedData.data.publishAt, body.eventStartDate);
+  if (!schedule.ok) return jsonError(c, requestId, schedule.msg, 400);
 
   const prisma = c.get('prisma');
   try {
@@ -239,17 +318,18 @@ router.post('/event', authMiddleware, clubHeadAuthMiddleware, async (c) => {
         isPaid: parsedData.data.isPaidEvent ?? parsedData.data.isPaid ?? false,
         qrCodeUrl: parsedData.data.paymentQRCode || parsedData.data.qrCodeUrl || null,
         createdById: userId,
+        publishAt: schedule.value,
       },
       select: { id: true },
     });
-    if (parsedData.data.coreTeamOnly) {
-      c.executionCtx.waitUntil(notifyCoreTeamOfEvent(prisma, getFcmCfg(c), { id: response.id, name: parsedData.data.eventName, clubId, creatorId: userId }));
-    } else {
-      c.executionCtx.waitUntil(notifyUsersOfPublicEvent(prisma, getFcmCfg(c), {
-        id: response.id, name: parsedData.data.eventName, clubName, clubId,
-      }));
+    // A scheduled event announces itself when the cron publishes it.
+    if (!schedule.value) {
+      c.executionCtx.waitUntil(announceNewEvent(prisma, getFcmCfg(c), {
+        id: response.id, EventName: parsedData.data.eventName, clubName, clubId,
+        coreTeamOnly: parsedData.data.coreTeamOnly ?? false, createdById: userId,
+      }).catch((err: any) => logger.error('New event announcement failed', { eventId: response.id, error: err?.message })));
     }
-    return c.json({ msg: 'event created', id: response.id }, 201);
+    return c.json({ msg: 'event created', id: response.id, publishAt: schedule.value }, 201);
   } catch (err: any) {
     logger.error(`[${requestId}] createEvent error`, { error: err.message });
     return jsonError(c, requestId, 'internal server error', 500, err);
@@ -411,7 +491,7 @@ const managesEventClub = async (prisma: any, eventId: string, userId: string) =>
   const [user, event] = await Promise.all([
     prisma.user.findUnique({ where: { id: userId }, select: { email: true } }),
     prisma.event.findUnique({ where: { id: eventId }, select: {
-      clubId: true, EventName: true, applicationStatus: true, coreTeamOnly: true,
+      clubId: true, EventName: true, applicationStatus: true, coreTeamOnly: true, publishAt: true,
       coHosts: { where: { userId }, select: { userId: true }, take: 1 },
     } }),
   ]);
@@ -436,7 +516,42 @@ router.get('/event/:id/organizer', authMiddleware, async (c) => {
     where: { eventId }, orderBy: { userId: 'asc' },
     select: { userId: true, user: { select: { name: true, email: true } } },
   }) : [];
-  return c.json({ role: manager ? 'manager' : 'cohost', coHosts, status: event.applicationStatus });
+  return c.json({
+    role: manager ? 'manager' : 'cohost', coHosts, status: event.applicationStatus,
+    publishAt: isScheduled(event) ? event.publishAt : null,
+  });
+});
+
+// Makes a scheduled event live straight away instead of waiting for its time.
+router.post('/event/:id/publish', authMiddleware, async (c) => {
+  const eventId = c.req.param('id');
+  const prisma = c.get('prisma');
+  const { event, manager } = await managesEventClub(prisma, eventId, c.get('userId'));
+  if (!event) return c.json({ msg: 'Event not found' }, 404);
+  if (!manager) return c.json({ msg: 'Only club organizers can publish an event' }, 403);
+  if (event.applicationStatus === 'cancelled') return c.json({ msg: 'This event was cancelled' }, 409);
+  const published = await publishEvent(prisma, getFcmCfg(c), eventId);
+  return c.json({ published, publishAt: null }, 200);
+});
+
+// Moves a scheduled event's go-live time. Live events cannot be unpublished.
+router.put('/event/:id/publish-at', authMiddleware, async (c) => {
+  const eventId = c.req.param('id');
+  const body = await readJson(c);
+  const prisma = c.get('prisma');
+  const { event, manager } = await managesEventClub(prisma, eventId, c.get('userId'));
+  if (!event) return c.json({ msg: 'Event not found' }, 404);
+  if (!manager) return c.json({ msg: 'Only club organizers can schedule an event' }, 403);
+  const current = await prisma.event.findUnique({ where: { id: eventId }, select: { startDate: true } });
+  const schedule = parsePublishAt(body.publishAt, current?.startDate);
+  if (!schedule.ok) return c.json({ msg: schedule.msg }, 400);
+  if (!schedule.value) return c.json({ msg: 'Choose a publish time, or use Publish now' }, 400);
+  const moved = await prisma.event.updateMany({
+    where: { id: eventId, publishAt: { gt: new Date() } },
+    data: { publishAt: schedule.value },
+  });
+  if (moved.count === 0) return c.json({ msg: 'This event is already live' }, 409);
+  return c.json({ publishAt: schedule.value }, 200);
 });
 
 router.put('/event/:id/cohosts', authMiddleware, async (c) => {
@@ -601,8 +716,11 @@ router.get('/eventByClub/:id', authMiddleware, async (c) => {
   const clubId = c.req.param('id');
   const prisma = c.get('prisma');
   try {
+    // Club organisers also see their scheduled events; everyone else only live ones.
+    const organiser = await isEventClubCoreMember(prisma, clubId, c.get('userId'));
     const events = await prisma.event.findMany({
-      where: { clubId }, select: eventSelectBase, orderBy: { createdAt: 'desc' },
+      where: organiser ? { clubId } : { AND: [{ clubId }, publishedWhere()] },
+      select: eventSelectBase, orderBy: { createdAt: 'desc' },
     });
     // A club with no events yet: 200 with an empty list.
     return c.json({ msg: events.length ? 'fetched' : 'no events yet', event: events.map(mapEventFees) }, 200);
@@ -624,7 +742,7 @@ router.get('/tags', async (c) => {
   const prisma = c.get('prisma');
   try {
     const rows = await prisma.event.findMany({
-      where: { tags: { isEmpty: false } }, select: { tags: true }, orderBy: { createdAt: 'desc' as const }, take: 1000,
+      where: { AND: [{ tags: { isEmpty: false } }, publishedWhere()] }, select: { tags: true }, orderBy: { createdAt: 'desc' as const }, take: 1000,
     });
     const tags = countTags(rows, 1000)
       .filter((entry) => !prefix || entry.tag.startsWith(prefix))
@@ -676,7 +794,8 @@ router.get('/search', async (c) => {
   if (upcomingRaw === 'true') {
     andFilters.push({ startDate: { gte: new Date().toISOString().substring(0, 10) } });
   }
-  const where = andFilters.length > 0 ? { AND: andFilters } : {};
+  andFilters.push(publishedWhere());
+  const where = { AND: andFilters };
 
   const prisma = c.get('prisma');
   try {
@@ -795,7 +914,7 @@ async function registerEvent(c: Context<HonoEnv>, body: any, legacy = false) {
   try {
     const result = await prisma.$transaction(async (tx) => {
       const event = await lockEventRegistration(tx, eventId);
-      if (!event) return { error: 'Event not found', status: 404 } as const;
+      if (!event || isScheduled(event)) return { error: 'Event not found', status: 404 } as const;
       if (event.coreTeamOnly && !(await isEventClubCoreMember(tx, event.clubId, userId))) {
         return { error: 'This event is restricted to the hosting club core team', status: 403 } as const;
       }
@@ -1294,7 +1413,7 @@ router.put('/event/:id', authMiddleware, specificClubHeadAuthMiddleware, async (
       mode: updated.EventMode,
       whatsappChange,
     };
-    if (change.startChanged || change.endChanged || change.venueChanged || change.modeChanged || change.accessChanged || change.whatsappChange) {
+    if (!isScheduled(updated) && (change.startChanged || change.endChanged || change.venueChanged || change.modeChanged || change.accessChanged || change.whatsappChange)) {
       c.executionCtx.waitUntil(notifyEventChanges(prisma, getFcmCfg(c), eventId, updated.EventName, change));
     }
     return c.json({ msg: 'Event updated successfully', response: mapEventFees(updated) }, 200);
