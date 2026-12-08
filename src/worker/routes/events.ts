@@ -15,7 +15,7 @@ import { notifyCheckedIn, notifyEventAnnouncement, notifyEventCancelled, notifyE
 import type { FcmConfig } from '../fcm';
 import { eventTime, isCalendarDate, registrationTimingError, validateEventDates } from '../utils/eventTime';
 import { acceptsRegistrationReminders } from '../registration-reminders';
-import { announceNewEvent, isScheduled, parsePublishAt, publishEvent, publishedWhere } from '../event-publish';
+import { announceNewEvent, announceSelect, isScheduled, parsePublishAt, publishEvent, publishedWhere } from '../event-publish';
 
 const router = new Hono<HonoEnv>();
 
@@ -95,6 +95,7 @@ const EventSchema = z.object({
   tagline: z.string().optional(), applicationStartDate: z.string().optional(),
   applicationEndDate: z.string().optional(),
   publishAt: z.string().nullable().optional(),
+  draft: z.boolean().optional(),
   maxParticipants: z.union([z.number(), z.string()]).optional().nullable(),
   coreTeamOnly: z.boolean().optional(),
   tags: z.union([z.array(z.string()), z.string()]).optional(),
@@ -180,12 +181,12 @@ router.get('/event/:id', async (c) => {
   try {
     const response = await prisma.event.findUnique({ where: { id: eventId }, select: { ...eventSelectBase, createdById: true } });
     if (!response) return jsonError(c, requestId, 'no such event', 404);
-    if (isScheduled(response)) {
-      // Only the people running a scheduled event can see it before it goes live.
+    if (response.applicationStatus === 'draft' || isScheduled(response)) {
+      // Only the people running a draft or scheduled event can see it before it goes live.
       const userId = await optionalUserId(c);
       const organiser = userId && (response.createdById === userId || (await managesEventClub(prisma, eventId, userId)).allowed);
-      // `scheduled` lets the website show a sign-in gate instead of a hard 404.
-      if (!organiser) return c.json({ msg: 'This event is not live yet', scheduled: true }, 404);
+      // The flags let the website show an access gate instead of a hard 404.
+      if (!organiser) return c.json({ msg: 'This event is not live yet', scheduled: isScheduled(response), draft: response.applicationStatus === 'draft' }, 404);
     }
     const { createdById: _creator, ...event } = response;
     return c.json({ msg: 'event found', response: event }, 200);
@@ -284,6 +285,9 @@ router.post('/event', authMiddleware, clubHeadAuthMiddleware, async (c) => {
 
   const schedule = parsePublishAt(parsedData.data.publishAt, body.eventStartDate);
   if (!schedule.ok) return jsonError(c, requestId, schedule.msg, 400);
+  if (parsedData.data.draft && schedule.value) {
+    return jsonError(c, requestId, 'A draft cannot also have a publish time', 400);
+  }
 
   const prisma = c.get('prisma');
   try {
@@ -297,6 +301,7 @@ router.post('/event', authMiddleware, clubHeadAuthMiddleware, async (c) => {
         startDate: body.eventStartDate, endDate: body.eventEndDate,
         applicationStartDate: parsedData.data.applicationStartDate || '',
         applicationEndDate: parsedData.data.applicationEndDate || '',
+        applicationStatus: parsedData.data.draft ? 'draft' : 'open',
         university: clubCollege, collegeStudentsOnly: body.collegeStudentsOnly,
         contactEmail: body.contactEmail, contactPhone: parsedData.data.contactPhone || body.contactPhone || '',
         participationFee: body.noParticipationFee,
@@ -518,6 +523,7 @@ router.get('/event/:id/organizer', authMiddleware, async (c) => {
   }) : [];
   return c.json({
     role: manager ? 'manager' : 'cohost', coHosts, status: event.applicationStatus,
+    draft: event.applicationStatus === 'draft',
     publishAt: isScheduled(event) ? event.publishAt : null,
   });
 });
@@ -530,6 +536,14 @@ router.post('/event/:id/publish', authMiddleware, async (c) => {
   if (!event) return c.json({ msg: 'Event not found' }, 404);
   if (!manager) return c.json({ msg: 'Only club organizers can publish an event' }, 403);
   if (event.applicationStatus === 'cancelled') return c.json({ msg: 'This event was cancelled' }, 409);
+  if (event.applicationStatus === 'draft') {
+    const published = await prisma.event.updateMany({ where: { id: eventId, applicationStatus: 'draft' }, data: { applicationStatus: 'closed' } });
+    if (published.count) {
+      const details = await prisma.event.findUnique({ where: { id: eventId }, select: announceSelect });
+      if (details) c.executionCtx.waitUntil(announceNewEvent(prisma, getFcmCfg(c), details));
+    }
+    return c.json({ published: published.count > 0, status: published.count > 0 ? 'closed' : 'draft', publishAt: null }, 200);
+  }
   const published = await publishEvent(prisma, getFcmCfg(c), eventId);
   return c.json({ published, publishAt: null }, 200);
 });
@@ -637,7 +651,8 @@ router.put('/event/:id/registration-state', authMiddleware, async (c) => {
   if (!manager) return c.json({ msg: 'Only club organizers can change registration' }, 403);
   const result = await prisma.$transaction(async (tx) => {
     const current = await lockEventRegistration(tx, eventId);
-    if (!current || current.applicationStatus === 'cancelled' || eventHasEnded(current)) return null;
+    if (!current || current.applicationStatus === 'cancelled' || current.applicationStatus === 'draft' || eventHasEnded(current)) return null;
+    if (input.data.open && (current.applicationStatus === 'draft' || (eventTime(current.startDate, 'start') !== null && eventTime(current.startDate, 'start')! <= Date.now()))) return null;
     const applicationStatus = input.data.open ? 'open' : 'closed';
     await tx.event.update({ where: { id: eventId }, data: { applicationStatus } });
     return applicationStatus;
