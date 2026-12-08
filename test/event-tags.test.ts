@@ -174,7 +174,7 @@ describe('GET /search with tags', () => {
     const res = await get(appWith(prisma), '/search?tag=%20Hackathon%20');
     expect(res.status).toBe(200);
     expect(findMany.mock.calls[0][0].where).toEqual({
-      AND: [{ tags: { has: 'hackathon' } }],
+      AND: [{ tags: { has: 'hackathon' } }, { OR: [{ publishAt: null }, { publishAt: { lte: expect.any(Date) } }] }],
     });
   });
 
@@ -194,10 +194,10 @@ describe('GET /search with tags', () => {
     expect(and).toContainEqual({ isPaid: false });
   });
 
-  it('a blank or symbol-only tag adds no filter', async () => {
+  it('a blank or symbol-only tag adds no filter, only the published-events filter', async () => {
     const { prisma, findMany } = searchPrisma();
     await get(appWith(prisma), '/search?tag=%3C%3E');
-    expect(findMany.mock.calls[0][0].where).toEqual({});
+    expect(findMany.mock.calls[0][0].where).toEqual({ AND: [{ OR: [{ publishAt: null }, { publishAt: { lte: expect.any(Date) } }] }] });
   });
 });
 

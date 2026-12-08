@@ -254,8 +254,11 @@ model event {
   eventQueue           eventQueue[]
   desiredSponsors      String?
   tags                 String[]            @default([])
+  /// While in the future the event is hidden from everyone but its organisers.
+  publishAt            DateTime?
 
   @@index([clubId])
+  @@index([publishAt])
   @@index([EventType])
   @@index([EventMode])
   @@index([university])
