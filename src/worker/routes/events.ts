@@ -1945,6 +1945,25 @@ router.post('/schedule/:eventId/session', authMiddleware, async (c) => {
   }
 });
 
+router.put('/schedule/:eventId/session/:sessionId', authMiddleware, async (c) => {
+  const eventId = c.req.param('eventId');
+  const sessionId = c.req.param('sessionId');
+  const body = await readJson(c);
+  const parsed = z.object({
+    time: z.string().trim().min(1), title: z.string().trim().min(1),
+    location: z.string().trim().min(1), description: z.string(), speakers: z.array(z.string()),
+  }).safeParse(body);
+  if (!parsed.success) return c.json({ msg: 'Valid time, title and location are required' }, 400);
+  const prisma = c.get('prisma');
+  const denied = await canManageSchedule(prisma, eventId, c.get('userId'));
+  if (denied) return c.json({ msg: denied.msg }, denied.status);
+  const updated = await prisma.scheduleSession.updateMany({
+    where: { id: sessionId, scheduleDay: { eventId } }, data: parsed.data,
+  });
+  if (!updated.count) return c.json({ msg: 'Session not found' }, 404);
+  return c.json({ msg: 'Session updated' });
+});
+
 router.delete('/schedule/:eventId/session/:sessionId', authMiddleware, async (c) => {
   const requestId = generateRequestId();
   const eventId = c.req.param('eventId');
