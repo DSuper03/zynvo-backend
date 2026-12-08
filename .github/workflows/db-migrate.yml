@@ -27,7 +27,7 @@ jobs:
     timeout-minutes: 15
     env:
       DIRECT_DATABASE_URL: ${{ secrets.DIRECT_DATABASE_URL }}
-      ALLOWED: ${{ inputs.allowed || '20261208000000_event_scheduled_publish' }}
+      ALLOWED: ${{ inputs.allowed || '20261204000000_event_registration_reminders 20261208000000_event_scheduled_publish' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
