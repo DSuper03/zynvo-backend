@@ -370,18 +370,32 @@ router.get('/founder-event-count', authMiddleware, async (c) => {
 
 // ── GET /getSpeakers ──────────────────────────────────────────
 
+async function canViewEventDetails(c: Context<HonoEnv>, eventId: string): Promise<boolean> {
+  const prisma = c.get('prisma');
+  const event = await prisma.event.findUnique({ where: { id: eventId }, select: {
+    applicationStatus: true, publishAt: true, createdById: true,
+  } });
+  if (!event) return false;
+  if (event.applicationStatus !== 'draft' && !isScheduled(event)) return true;
+  const userId = await optionalUserId(c);
+  return Boolean(userId && (event.createdById === userId || (await managesEventClub(prisma, eventId, userId)).allowed));
+}
+
 router.get('/getSpeakers', async (c) => {
   const requestId = generateRequestId();
   const eventId = c.req.query('id') ?? '';
   if (!eventId) return jsonError(c, requestId, 'Event ID is required', 400);
   const prisma = c.get('prisma');
   try {
+    c.header('Cache-Control', 'private, no-store');
+    if (!(await canViewEventDetails(c, eventId))) return jsonError(c, requestId, 'Event not found', 404);
     const speakers = await withRetry(() => prisma.speakers.findMany({
       where: { eventId },
-      select: { id: true, profilePic: true, about: true, name: true, email: true, eventId: true },
+      select: { id: true, profilePic: true, about: true, name: true, eventId: true },
     }));
     // No speakers yet is a normal state: 200 with an empty list (callers use `speakers || []`).
-    return c.json({ msg: speakers.length ? 'speakers are there' : 'No speakers added for the event', speakers }, 200);
+    return c.json({ msg: speakers.length ? 'speakers are there' : 'No speakers added for the event',
+      speakers: speakers.map(({ id, profilePic, about, name, eventId }) => ({ id, profilePic, about, name, eventId })) }, 200);
   } catch (err: any) {
     return jsonError(c, requestId, 'internal server error', 500, err);
   }
@@ -1292,8 +1306,8 @@ router.get('/:eventId/judges', async (c) => {
   const eventId = c.req.param('eventId');
   const prisma = c.get('prisma');
   try {
-    const event = await prisma.event.findUnique({ where: { id: eventId }, select: { id: true } });
-    if (!event) return jsonError(c, requestId, 'Event not found', 404);
+    c.header('Cache-Control', 'private, no-store');
+    if (!(await canViewEventDetails(c, eventId))) return jsonError(c, requestId, 'Event not found', 404);
     const data = await prisma.judges.findMany({ where: { eventId }, orderBy: { createdAt: 'desc' } });
     return c.json({ msg: 'Judges fetched successfully', data }, 200);
   } catch (err: any) {
@@ -1897,6 +1911,8 @@ router.get('/schedule/:eventId', async (c) => {
   const eventId = c.req.param('eventId');
   const prisma = c.get('prisma');
   try {
+    c.header('Cache-Control', 'private, no-store');
+    if (!(await canViewEventDetails(c, eventId))) return jsonError(c, requestId, 'Event not found', 404);
     const days = await withRetry(() => prisma.scheduleDay.findMany({
       where: { eventId },
       include: { sessions: true },
