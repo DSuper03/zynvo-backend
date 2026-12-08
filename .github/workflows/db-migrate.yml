@@ -1,0 +1,55 @@
+name: Apply database migrations
+
+# Applies pending Prisma migrations to the production database using the
+# DIRECT_DATABASE_URL secret. It refuses to run if any pending migration is
+# not listed in `allowed`, so an unexpected history gap never re-runs old SQL.
+
+on:
+  workflow_dispatch:
+    inputs:
+      allowed:
+        description: Space-separated migration names allowed to be applied
+        required: true
+  push:
+    branches: [feat/scheduled-publish]
+    paths: [.github/workflows/db-migrate.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: db-migrate
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DIRECT_DATABASE_URL: ${{ secrets.DIRECT_DATABASE_URL }}
+      ALLOWED: ${{ inputs.allowed || '20261208000000_event_scheduled_publish' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - run: npm ci --ignore-scripts
+      - name: Show target host
+        run: node -e 'const u=new URL(process.env.DIRECT_DATABASE_URL);console.log("host:",u.host)'
+      - name: Check pending migrations
+        run: |
+          set +e
+          npx prisma migrate status > status.txt 2>&1
+          set -e
+          cat status.txt
+          pending=$(awk '/have not yet been applied/{f=1;next} f && /^[0-9]{14}_/{print $1} f && /^$/{if(n++)f=0}' status.txt)
+          echo "Pending: ${pending:-none}"
+          for m in $pending; do
+            case " $ALLOWED " in *" $m "*) ;; *) echo "::error::Unexpected pending migration $m"; exit 1;; esac
+          done
+          if grep -qiE "failed|drift|not found locally" status.txt; then echo "::error::Migration history needs a look"; exit 1; fi
+      - name: Apply
+        run: npx prisma migrate deploy
+      - name: Final status
+        run: npx prisma migrate status
