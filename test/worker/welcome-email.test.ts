@@ -11,6 +11,7 @@ const env = {
   CLERK_WEBHOOK_SECRET: secret,
   WELCOME_EMAIL_ENABLED: 'true',
   PLAY_STORE_URL: 'https://play.google.com/store/apps/details?id=test',
+  UNSUBSCRIBE_SECRET: 'welcome-test-unsubscribe',
 };
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -87,6 +88,7 @@ describe('Clerk welcome webhook', () => {
   function setup(enabled = 'true', fail = false) {
     const claims = new Set();
     const db = {
+      emailUnsubscribe: { findUnique: vi.fn(async () => null) },
       $executeRaw: vi.fn(async (sql: TemplateStringsArray, id: string) => {
         if (sql[0].startsWith('UPDATE')) return 1;
         if (claims.has(id)) return 0;

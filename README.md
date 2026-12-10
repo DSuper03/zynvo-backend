@@ -43,6 +43,24 @@ Deployment:
 5. Create a new test user through Clerk and inspect the endpoint delivery logs,
    Worker logs and recipient inbox. Replaying its event must not send again.
 
+## Unsubscribe
+
+Product and event email carry `List-Unsubscribe` and
+`List-Unsubscribe-Post: List-Unsubscribe=One-Click`. Gmail and Apple Mail show
+the built-in Unsubscribe action; the footer link points to
+`https://www.zynvosocial.com/unsubscribe?t=<signed token>`.
+
+- The Worker serves `GET /unsubscribe` (confirmation page) and
+  `POST /unsubscribe` (one-click, form or empty body). The Next.js app on
+  `www.zynvosocial.com` proxies `/unsubscribe` to the Worker so the printed
+  link resolves on the public domain.
+- Tokens are `base64url(email).base64url(HMAC-SHA256)` signed with
+  `UNSUBSCRIBE_SECRET`, falling back to `JWT_SECRET` when it is unset:
+  `npx wrangler secret put UNSUBSCRIBE_SECRET`.
+- Opt-outs are stored in `EmailUnsubscribe`. Every `marketing` send checks the
+  table first and stays silent for addresses on it (security email is
+  unaffected). Mark a send `marketing: true` to get the headers and the check.
+
 Delivery policy: verified events are acknowledged with 200 immediately; sending
 runs in Workers `waitUntil`. Invalid/unsigned signatures return 400. Missing
 signing configuration returns 503. A separate PostgreSQL `WelcomeEmailDelivery`
