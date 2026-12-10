@@ -14,6 +14,8 @@ export type CFEnv = {
   MAIL_REPLY_TO?: string;
   PLAY_STORE_URL?: string;
   WELCOME_EMAIL_ENABLED?: string;
+  /** Signs unsubscribe links; falls back to JWT_SECRET when unset. */
+  UNSUBSCRIBE_SECRET?: string;
   /** Cloudflare Hyperdrive binding (wrangler.toml [[hyperdrive]]). */
   HYPERDRIVE: { connectionString: string };
   /** 'true' pauses API writes, webhooks, and scheduled work during cutover. */

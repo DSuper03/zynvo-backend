@@ -16,6 +16,9 @@ import type { FcmConfig } from '../fcm';
 import { eventTime, isCalendarDate, registrationTimingError, validateEventDates } from '../utils/eventTime';
 import { acceptsRegistrationReminders } from '../registration-reminders';
 import { announceNewEvent, announceSelect, isScheduled, parsePublishAt, publishEvent, publishedWhere } from '../event-publish';
+import { createEmailSender } from '../lib/email';
+import { unsubscribeUrl } from '../lib/unsubscribe';
+import { eventRegistrationEmail } from '../emails/eventRegistration';
 
 const router = new Hono<HonoEnv>();
 
@@ -930,6 +933,86 @@ function deliverPromotions(c: Context<HonoEnv>, eventId: string, promotions: Pro
   }
 }
 
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function shortEventDate(value: string | null | undefined) {
+  if (!value) return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(value);
+  if (!match) return value;
+  const month = MONTHS[Number(match[2]) - 1];
+  return month ? `${Number(match[3])} ${month} ${match[1]}` : value;
+}
+
+function eventWhenLabel(start: string, end: string | null) {
+  const from = shortEventDate(start);
+  if (!from) return undefined;
+  const to = end && end !== start ? shortEventDate(end) : null;
+  return to ? `${from} - ${to}` : from;
+}
+
+type EmailEvent = {
+  id: string;
+  EventName: string;
+  clubName: string;
+  startDate: string;
+  endDate: string | null;
+  Venue: string;
+  EventMode: string;
+};
+
+async function sendRegistrationEmail(
+  prisma: HonoEnv['Variables']['prisma'],
+  env: HonoEnv['Bindings'],
+  event: EmailEvent,
+  userId: string
+) {
+  // Confirmations only. Paid registrations wait for payment verification.
+  if (!env.ZEPTOMAIL_TOKEN) return;
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { email: true, name: true },
+  });
+  if (!user?.email) return;
+  const firstName = user.name?.trim().split(/\s+/)[0] || 'there';
+  const template = eventRegistrationEmail({
+    firstName,
+    eventName: event.EventName,
+    clubName: event.clubName || undefined,
+    eventDate: eventWhenLabel(event.startDate, event.endDate),
+    eventVenue:
+      event.EventMode?.toLowerCase() === 'online'
+        ? 'Online'
+        : event.Venue || undefined,
+    playStoreUrl:
+      env.PLAY_STORE_URL ||
+      'https://play.google.com/store/apps/details?id=com.zynvosocial.app',
+    unsubscribeUrl: await unsubscribeUrl(user.email, env),
+  });
+  await createEmailSender(env, prisma)({
+    to: user.email,
+    toName: firstName,
+    marketing: true,
+    ...template,
+  });
+}
+
+function queueRegistrationEmail(
+  c: Context<HonoEnv>,
+  prisma: HonoEnv['Variables']['prisma'],
+  event: EmailEvent,
+  userId: string
+) {
+  c.executionCtx.waitUntil(
+    sendRegistrationEmail(prisma, c.env, event, userId).catch((error) =>
+      logger.error('Event registration email failed', {
+        eventId: event.id,
+        userId,
+        error: error instanceof Error ? error.message : String(error),
+      })
+    )
+  );
+}
+
 router.post('/registerEvent', authMiddleware, async (c) => registerEvent(c, await readJson(c)));
 
 async function registerEvent(c: Context<HonoEnv>, body: any, legacy = false) {
@@ -994,6 +1077,9 @@ async function registerEvent(c: Context<HonoEnv>, body: any, legacy = false) {
     const { registration, event, autoApproved, promotions } = result;
     const { approvalStatus } = registration;
     deliverPromotions(c, eventId, promotions);
+    if (approvalStatus === 'approved' && !event.isPaid) {
+      queueRegistrationEmail(c, prisma, event, userId);
+    }
     if (approvalStatus !== 'waitlisted') {
       c.executionCtx.waitUntil(notifyOrganisersOfRegistration(prisma, getFcmCfg(c), {
         eventId, attendeeId: userId, needsApproval: approvalStatus === 'pending', paymentToReview: Boolean(event.isPaid), autoApproved,
@@ -1575,7 +1661,7 @@ router.put('/eventQueue/:eventId/approve', authMiddleware, async (c) => {
       await tx.eventQueue.deleteMany({ where: { eventId, userId: { in: updatedUserIds } } });
     }
     const promotions = !accepted && updatedUserIds.length ? await promoteWaitlist(tx, currentEvent) : [];
-    return { updatedUserIds, promotions, capacityBlocked: pending.length > updatedUserIds.length };
+    return { updatedUserIds, promotions, capacityBlocked: pending.length > updatedUserIds.length, emailEvent: currentEvent };
   });
   if (!result) return c.json({ msg: 'Event not found' }, 404);
   if ('cancelled' in result && result.cancelled) return c.json({ msg: 'This event was cancelled' }, 409);
@@ -1586,6 +1672,9 @@ router.put('/eventQueue/:eventId/approve', authMiddleware, async (c) => {
   }
   const { updatedUserIds, promotions, capacityBlocked } = result;
   deliverPromotions(c, eventId, promotions);
+  if (accepted && result.emailEvent && !result.emailEvent.isPaid) {
+    for (const id of updatedUserIds) queueRegistrationEmail(c, prisma, result.emailEvent, id);
+  }
   if (updatedUserIds.length) {
     c.executionCtx.waitUntil(sendToMany(prisma as unknown as AppPrismaClient, getFcmCfg(c), {
       userIds: updatedUserIds,
@@ -2235,7 +2324,7 @@ router.put('/:eventId/payment', authMiddleware, async (c) => {
   try {
     const denied = await canManageSchedule(prisma, eventId, c.get('userId'));
     if (denied) return c.json({ msg: denied.msg }, denied.status);
-    const event = await prisma.event.findUnique({ where: { id: eventId }, select: { isPaid: true, EventName: true } });
+    const event = await prisma.event.findUnique({ where: { id: eventId }, select: { isPaid: true, EventName: true, id: true, clubName: true, startDate: true, endDate: true, Venue: true, EventMode: true } });
     if (!event?.isPaid) return c.json({ msg: 'This event is free.' }, 400);
 
     const updated = await prisma.userEvents.updateMany({
@@ -2254,6 +2343,7 @@ router.put('/:eventId/payment', authMiddleware, async (c) => {
       data: { eventId, route: `/events/${eventId}` },
       push: true,
     }));
+    if (status === 'CONFIRMED') queueRegistrationEmail(c, prisma, event, attendeeId);
     return c.json({ msg: status === 'CONFIRMED' ? 'Payment confirmed' : 'Payment rejected', paymentStatus: status }, 200);
   } catch (err: any) {
     logger.error(`[${requestId}] payment decision error`, { error: err.message, eventId });

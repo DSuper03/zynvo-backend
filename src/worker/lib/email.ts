@@ -1,4 +1,12 @@
-export interface EmailEnv {
+import {
+  isUnsubscribed,
+  unsubscribeMailto,
+  unsubscribeUrl,
+  type UnsubscribeEnv,
+  type UnsubscribePrisma,
+} from './unsubscribe';
+
+export interface EmailEnv extends UnsubscribeEnv {
   ZEPTOMAIL_TOKEN?: string;
   ZEPTOMAIL_API_URL?: string;
   MAIL_FROM?: string;
@@ -12,12 +20,32 @@ export interface EmailMessage {
   html: string;
   text: string;
   replyTo?: string;
+  /** Product/event mail: adds List-Unsubscribe headers and skips opt-outs. */
+  marketing?: boolean;
+  /** Extra MIME headers, e.g. forwarded custom headers. */
+  headers?: Record<string, string>;
 }
 
 /** Product mail only. Bind Worker configuration once, then reuse sendEmail. */
-export function createEmailSender(env: EmailEnv) {
+export function createEmailSender(
+  env: EmailEnv,
+  prisma?: UnsubscribePrisma
+) {
   return async function sendEmail(message: EmailMessage): Promise<void> {
     if (!env.ZEPTOMAIL_TOKEN) throw new Error('ZEPTOMAIL_TOKEN is missing');
+
+    let headers = message.headers;
+    if (message.marketing) {
+      // Opt-outs win over every send, including retries and webhook replays.
+      if (prisma && (await isUnsubscribed(prisma, message.to))) return;
+      const link = await unsubscribeUrl(message.to, env);
+      headers = {
+        'List-Unsubscribe': `<${link}>, <${unsubscribeMailto(env)}>`,
+        'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
+        ...headers,
+      };
+    }
+
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 10_000);
     try {
@@ -51,6 +79,7 @@ export function createEmailSender(env: EmailEnv) {
             subject: message.subject,
             htmlbody: message.html,
             textbody: message.text,
+            ...(headers ? { mime_headers: headers } : {}),
           }),
         }
       );

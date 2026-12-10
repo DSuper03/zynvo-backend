@@ -42,6 +42,7 @@ import contactRouter from './routes/contact';
 import reportsRouter from './routes/reports';
 import opsRouter from './routes/ops';
 import dropsRouter from './routes/drops';
+import unsubscribeRouter from './routes/unsubscribe';
 
 const app = new Hono<HonoEnv>();
 
@@ -109,6 +110,9 @@ app.route('/api/v2/admin', adminRouter);
 
 // Internal ops (alerts from the website, test message, digest) — secret-protected
 app.route('/api/v1/ops', opsRouter);
+
+// Public unsubscribe page and Gmail one-click POST (also aliased under /api/v1).
+app.route('/', unsubscribeRouter);
 
 // ── 404 fallback ──────────────────────────────────────────────
 app.notFound((c) => c.json({ msg: 'Not found' }, 404));
