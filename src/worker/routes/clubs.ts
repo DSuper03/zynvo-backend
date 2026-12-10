@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { readCache } from '../middleware/read-cache';
 import type { HonoEnv } from '../types';
 import { authMiddleware } from '../middleware/auth';
 import { generateRequestId, jsonError } from '../utils/response';
@@ -93,7 +94,7 @@ router.get('/getAll', async (c) => {
 
 // ── GET /public ───────────────────────────────────────────────
 
-router.get('/public', async (c) => {
+router.get('/public', readCache(30), async (c) => {
   const requestId = generateRequestId();
   const collegeName = c.req.query('collegeName');
   const page = Math.max(1, parseInt(c.req.query('page') ?? '1') || 1);

@@ -17,8 +17,17 @@ export const prismaMiddleware: MiddlewareHandler<HonoEnv> = async (c, next) => {
   // The health check never touches the database.
   if (c.req.path === '/health') return next();
 
-  const prisma = createPrismaClient(c.env.HYPERDRIVE.connectionString);
-  c.set('prisma', prisma as any);
+  // Cache hits, rejected authentication and non-database routes need no client.
+  // Resolve the proxy only when a handler actually accesses a Prisma model.
+  let prisma: ReturnType<typeof createPrismaClient> | undefined;
+  const lazy = new Proxy({} as ReturnType<typeof createPrismaClient>, {
+    get(_target, property) {
+      prisma ??= createPrismaClient(c.env.HYPERDRIVE.connectionString);
+      const value = Reflect.get(prisma, property);
+      return typeof value === 'function' ? value.bind(prisma) : value;
+    },
+  });
+  c.set('prisma', lazy as any);
   try {
     await next();
   } finally {
@@ -30,8 +39,8 @@ export const prismaMiddleware: MiddlewareHandler<HonoEnv> = async (c, next) => {
     }
     const pending = ((ctx as any)?.pendingWork as Promise<unknown>[] | undefined) ?? [];
     if (ctx && pending.length > 0) {
-      ctx.waitUntil(Promise.allSettled([...pending]).then(() => disconnect(prisma)));
-    } else {
+      ctx.waitUntil(Promise.allSettled([...pending]).then(() => prisma ? disconnect(prisma) : undefined));
+    } else if (prisma) {
       await disconnect(prisma);
     }
   }
