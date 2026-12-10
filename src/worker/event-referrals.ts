@@ -24,7 +24,7 @@ export async function recordEventReferral(
 }
 
 type Counts = { submitted: number; pending: number; approved: number; checkedIn: number };
-type Leader = Counts & { referrerId: string; name: string | null };
+type Leader = Counts & { referrerId: string; name: string | null; avatarUrl: string | null };
 export const emptyReferralCounts: Counts = { submitted: 0, pending: 0, approved: 0, checkedIn: 0 };
 
 const totals = Prisma.sql`
@@ -49,13 +49,21 @@ export async function referralCounts(db: Prisma.TransactionClient, eventId: stri
 
 export function referralLeaderboard(db: Prisma.TransactionClient, eventId: string) {
   return db.$queryRaw<Leader[]>`
-    SELECT a."referrerId", u."name", ${totals}
+    SELECT a."referrerId", u."name", u."profileAvatar" AS "avatarUrl", ${totals}
     FROM "EventReferralAttribution" a
     JOIN "userEvents" r USING ("eventId", "userId")
     JOIN "User" u ON u."id" = a."referrerId"
     WHERE a."eventId" = ${eventId}
-    GROUP BY a."referrerId", u."name"
+    GROUP BY a."referrerId", u."name", u."profileAvatar"
     ORDER BY approved DESC, "checkedIn" DESC, submitted DESC, a."referrerId"
     LIMIT 25
   `;
+}
+
+/** The public list includes only confirmed referrals and public profile fields. */
+export async function publicReferralLeaderboard(db: Prisma.TransactionClient, eventId: string) {
+  const rows = await referralLeaderboard(db, eventId);
+  return rows.filter(row => row.approved > 0).map(({ name, avatarUrl, approved }) => ({
+    name, avatarUrl, confirmed: approved,
+  }));
 }

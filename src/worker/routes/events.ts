@@ -19,7 +19,7 @@ import { announceNewEvent, announceSelect, isScheduled, parsePublishAt, publishE
 import { createEmailSender } from '../lib/email';
 import { unsubscribeUrl } from '../lib/unsubscribe';
 import { eventRegistrationEmail } from '../emails/eventRegistration';
-import { emptyReferralCounts, recordEventReferral, referralCounts, referralLeaderboard } from '../event-referrals';
+import { emptyReferralCounts, publicReferralLeaderboard, recordEventReferral, referralCounts, referralLeaderboard } from '../event-referrals';
 
 const router = new Hono<HonoEnv>();
 
@@ -892,6 +892,21 @@ router.get('/referrals/:eventId/me', authMiddleware, async (c) => {
   const canShare = campaign.enabled && canShareReferral(campaign.event);
   const counts = link ? await referralCounts(db, eventId, referrerId) : emptyReferralCounts;
   return c.json({ enabled: campaign.enabled, canShare, code: canShare ? link?.code ?? null : null, counts });
+});
+
+router.get('/referrals/:eventId/leaderboard', async (c) => {
+  const eventId = c.req.param('eventId');
+  const db = c.get('prisma');
+  c.header('Cache-Control', 'no-store');
+  const campaign = await db.eventReferralCampaign.findUnique({
+    where: { eventId }, select: { enabled: true, event: { select: referralEventSelect } },
+  });
+  const event = campaign?.event;
+  if (!campaign?.enabled || !event || event.coreTeamOnly || isScheduled(event)
+      || event.applicationStatus === 'draft' || event.applicationStatus === 'cancelled') {
+    return c.json({ enabled: false, leaders: [] });
+  }
+  return c.json({ enabled: true, leaders: await publicReferralLeaderboard(db, eventId) });
 });
 
 router.post('/referrals/:eventId/me', authMiddleware, async (c) => {
