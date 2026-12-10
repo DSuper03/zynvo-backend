@@ -19,6 +19,7 @@ import { announceNewEvent, announceSelect, isScheduled, parsePublishAt, publishE
 import { createEmailSender } from '../lib/email';
 import { unsubscribeUrl } from '../lib/unsubscribe';
 import { eventRegistrationEmail } from '../emails/eventRegistration';
+import { emptyReferralCounts, recordEventReferral, referralCounts, referralLeaderboard } from '../event-referrals';
 
 const router = new Hono<HonoEnv>();
 
@@ -513,7 +514,7 @@ const managesEventClub = async (prisma: any, eventId: string, userId: string) =>
   const [user, event] = await Promise.all([
     prisma.user.findUnique({ where: { id: userId }, select: { email: true } }),
     prisma.event.findUnique({ where: { id: eventId }, select: {
-      clubId: true, EventName: true, applicationStatus: true, coreTeamOnly: true, publishAt: true,
+      clubId: true, EventName: true, applicationStatus: true, coreTeamOnly: true, publishAt: true, endDate: true,
       coHosts: { where: { userId }, select: { userId: true }, take: 1 },
     } }),
   ]);
@@ -859,6 +860,99 @@ function eventHasEnded(event: { endDate: string | null }) {
   return end !== null && end <= Date.now();
 }
 
+const referralEventSelect = { coreTeamOnly: true, applicationStatus: true, publishAt: true, endDate: true } as const;
+type ReferralEvent = Prisma.eventGetPayload<{ select: typeof referralEventSelect }>;
+
+function canShareReferral(event: ReferralEvent) {
+  return !event.coreTeamOnly && !isScheduled(event) && !eventHasEnded(event)
+    && event.applicationStatus !== 'draft' && event.applicationStatus !== 'cancelled';
+}
+
+async function lockReferralEvent(tx: Prisma.TransactionClient, eventId: string) {
+  const [event] = await tx.$queryRaw<ReferralEvent[]>`
+    SELECT "coreTeamOnly", "applicationStatus", "publishAt", "endDate"
+    FROM "event" WHERE "id" = ${eventId} FOR UPDATE
+  `;
+  return event;
+}
+
+router.get('/referrals/:eventId/me', authMiddleware, async (c) => {
+  const eventId = c.req.param('eventId');
+  const referrerId = c.get('userId');
+  const db = c.get('prisma');
+  const campaign = await db.eventReferralCampaign.findUnique({
+    where: { eventId }, select: { enabled: true, event: { select: referralEventSelect } },
+  });
+  if (!campaign || campaign.event.coreTeamOnly || isScheduled(campaign.event) || campaign.event.applicationStatus === 'draft') {
+    return c.json({ enabled: false, canShare: false, code: null, counts: emptyReferralCounts });
+  }
+  const link = await db.eventReferralLink.findUnique({
+    where: { eventId_referrerId: { eventId, referrerId } }, select: { code: true },
+  });
+  const canShare = campaign.enabled && canShareReferral(campaign.event);
+  const counts = link ? await referralCounts(db, eventId, referrerId) : emptyReferralCounts;
+  return c.json({ enabled: campaign.enabled, canShare, code: canShare ? link?.code ?? null : null, counts });
+});
+
+router.post('/referrals/:eventId/me', authMiddleware, async (c) => {
+  const eventId = c.req.param('eventId');
+  const referrerId = c.get('userId');
+  const db = c.get('prisma');
+  const link = await db.$transaction(async (tx) => {
+    const event = await lockReferralEvent(tx, eventId);
+    if (!event || !canShareReferral(event)) return null;
+    const campaign = await tx.eventReferralCampaign.findUnique({ where: { eventId }, select: { enabled: true } });
+    if (!campaign?.enabled) return null;
+    return tx.eventReferralLink.upsert({
+      where: { eventId_referrerId: { eventId, referrerId } },
+      create: { eventId, referrerId },
+      update: {},
+      select: { code: true },
+    });
+  });
+  return link ? c.json(link) : c.json({ msg: 'Referral links are unavailable for this event.' }, 409);
+});
+
+router.get('/eventQueue/:eventId/referrals', authMiddleware, async (c) => {
+  const eventId = c.req.param('eventId');
+  const db = c.get('prisma');
+  const { event, allowed, manager } = await managesEventClub(db, eventId, c.get('userId'));
+  if (!event) return c.json({ msg: 'Event not found' }, 404);
+  if (!allowed) return c.json({ msg: 'Only event organizers can view referrals' }, 403);
+  const campaign = await db.eventReferralCampaign.findUnique({ where: { eventId }, select: { enabled: true } });
+  const [counts, leaders] = campaign
+    ? await Promise.all([referralCounts(db, eventId), referralLeaderboard(db, eventId)])
+    : [emptyReferralCounts, []];
+  return c.json({
+    enabled: campaign?.enabled ?? false,
+    canEdit: manager && Boolean(campaign?.enabled || canShareReferral(event)),
+    counts,
+    leaders,
+  });
+});
+
+router.put('/eventQueue/:eventId/referrals', authMiddleware, async (c) => {
+  const eventId = c.req.param('eventId');
+  const db = c.get('prisma');
+  const parsed = z.object({ enabled: z.boolean() }).safeParse(await readJson(c));
+  if (!parsed.success) return c.json({ msg: 'Choose whether to enable referrals' }, 400);
+  const { event, manager } = await managesEventClub(db, eventId, c.get('userId'));
+  if (!event) return c.json({ msg: 'Event not found' }, 404);
+  if (!manager) return c.json({ msg: 'Only event managers can change referrals' }, 403);
+  const { enabled } = parsed.data;
+  const saved = await db.$transaction(async (tx) => {
+    const current = await lockReferralEvent(tx, eventId);
+    if (!current || (enabled && !canShareReferral(current))) return false;
+    if (enabled) {
+      await tx.eventReferralCampaign.upsert({ where: { eventId }, create: { eventId }, update: { enabled } });
+    } else {
+      await tx.eventReferralCampaign.updateMany({ where: { eventId }, data: { enabled } });
+    }
+    return true;
+  });
+  return saved ? c.json({ enabled }) : c.json({ msg: 'Referrals are available for published public events.' }, 409);
+});
+
 type SeatEvent = Pick<Prisma.eventGetPayload<Record<string, never>>, 'id' | 'EventName' | 'maxParticipants' | 'endDate' | 'isPaid' | 'acceptanceBased' | 'autoApproveSameCollege' | 'university' | 'applicationStatus'>;
 
 function autoApproves(event: SeatEvent, college: string | null | undefined) {
@@ -1066,6 +1160,7 @@ async function registerEvent(c: Context<HonoEnv>, body: any, legacy = false) {
         },
         select: { userId: true, eventId: true, uniquePassId: true, paymentStatus: true, approvalStatus: true },
       });
+      if (canShareReferral(event)) await recordEventReferral(tx, eventId, userId, body.referralCodes);
       if (answers.size) await tx.registrationAnswer.createMany({
         data: [...answers].map(([questionId, answer]) => ({ questionId, userId, eventId, answer })),
       });
