@@ -4,6 +4,7 @@ import type { HonoEnv } from '../types';
 import { authMiddleware, optionalUserId } from '../middleware/auth';
 import { generateRequestId, jsonError } from '../utils/response';
 import { memo } from '../cache';
+import { readCache } from '../middleware/read-cache';
 import { logger } from '../logger';
 import { rateLimiter } from '../middleware/ratelimit';
 import { cleanCollegeName, collegeKey, isPlaceholderCollege, sameCollege } from '../utils/college';
@@ -62,7 +63,7 @@ router.get('/getUser', authMiddleware, async (c) => {
 
 // ── GET /getSidebarUser ───────────────────────────────────────
 
-router.get('/getSidebarUser', authMiddleware, async (c) => {
+router.get('/getSidebarUser', authMiddleware, readCache(30), async (c) => {
   const requestId = generateRequestId();
   const userId = c.get('userId');
   const prisma = c.get('prisma');
