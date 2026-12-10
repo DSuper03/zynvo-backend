@@ -22,6 +22,41 @@ router.get('/getUser', authMiddleware, async (c) => {
   const userId = c.get('userId');
   const prisma = c.get('prisma');
   try {
+    if (c.req.query('view') === 'registrations') {
+      const eventId = c.req.query('eventId')?.trim();
+      c.header('Cache-Control', 'private, no-store');
+      if (eventId === '') return jsonError(c, requestId, 'Event ID is required', 400);
+
+      // Read the event IDs directly from the user's registrations. Event pages
+      // do not need the related events, posts, or club memberships.
+      const user = await prisma.user.findUnique({
+        where: { id: userId },
+        select: {
+          id: true, name: true, email: true, collegeName: true, profileAvatar: true,
+          eventAttended: {
+            where: eventId ? { eventId } : undefined,
+            select: {
+              eventId: true,
+              uniquePassId: Boolean(eventId),
+              checkedInAt: Boolean(eventId),
+              approvalStatus: Boolean(eventId),
+              paymentStatus: Boolean(eventId),
+            },
+          },
+        },
+      });
+      if (!user) return jsonError(c, requestId, 'User not found', 404);
+      return c.json({
+        user: {
+          ...user,
+          eventAttended: user.eventAttended.map(({ eventId: id, ...registration }) => ({
+            ...registration,
+            event: { id },
+          })),
+        },
+      }, 200);
+    }
+
     const user = await prisma.user.findUnique({
       where: { id: userId },
       select: {
