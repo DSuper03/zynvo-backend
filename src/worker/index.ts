@@ -10,6 +10,7 @@ import { cors } from 'hono/cors';
 import { logger as honoLogger } from 'hono/logger';
 import type { CFEnv, HonoEnv } from './types';
 import { prismaMiddleware } from './middleware/prisma';
+import { invalidateReadCache } from './middleware/read-cache';
 import { alertingMiddleware, normalizePath } from './middleware/alerting';
 import { maintenanceMiddleware } from './maintenance';
 import { logger } from './logger';
@@ -71,6 +72,7 @@ app.use('*', maintenanceMiddleware);
 
 // ── Telegram alerts for 5xx / logged errors ───────────────────
 app.use('*', alertingMiddleware);
+app.use('*', invalidateReadCache);
 
 // ── Prisma client (one per request, disconnected after work) ──
 app.use('*', prismaMiddleware);

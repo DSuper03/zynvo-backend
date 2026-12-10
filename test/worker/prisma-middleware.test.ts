@@ -37,12 +37,12 @@ beforeEach(() => {
 describe('prisma middleware', () => {
   it('creates a Hyperdrive client and disconnects before responding', async () => {
     const { c, set } = context();
-    const next = vi.fn(async () => {});
+    const next = vi.fn(async () => { void set.mock.calls[0][1].user; });
 
     await prismaMiddleware(c, next);
 
     expect(mocks.create).toHaveBeenCalledWith(connectionString);
-    expect(set).toHaveBeenCalledWith('prisma', expect.objectContaining({ $disconnect: mocks.disconnect }));
+    expect(set).toHaveBeenCalledWith('prisma', expect.any(Object));
     expect(next).toHaveBeenCalledOnce();
     expect(mocks.disconnect).toHaveBeenCalledOnce();
   });
@@ -53,7 +53,7 @@ describe('prisma middleware', () => {
     const { c, waitUntil } = context([background]);
     waitUntil.mockImplementation((task: Promise<unknown>) => task);
 
-    await prismaMiddleware(c, vi.fn(async () => {}));
+    await prismaMiddleware(c, vi.fn(async () => { void (c as any).set.mock.calls[0][1].user; }));
     expect(mocks.disconnect).not.toHaveBeenCalled();
 
     finish();
@@ -71,5 +71,31 @@ describe('prisma middleware', () => {
     expect(next).toHaveBeenCalledOnce();
     expect(mocks.create).not.toHaveBeenCalled();
     expect(set).not.toHaveBeenCalled();
+  });
+
+  it('does not construct a client for a cached response or a rejected token', async () => {
+    const { c } = context();
+    await prismaMiddleware(c, async () => {});
+    expect(mocks.create).not.toHaveBeenCalled();
+    expect(mocks.disconnect).not.toHaveBeenCalled();
+  });
+
+  it('disconnects clients first used in background work', async () => {
+    let start!: () => void;
+    const ready = new Promise<void>((resolve) => { start = resolve; });
+    const { c, set, waitUntil } = context();
+    const background = ready.then(() => { void set.mock.calls[0][1].user; });
+    (c.executionCtx as any).pendingWork.push(background);
+    await prismaMiddleware(c, async () => {});
+    expect(mocks.create).not.toHaveBeenCalled();
+    start();
+    await waitUntil.mock.calls[0][0];
+    expect(mocks.disconnect).toHaveBeenCalledOnce();
+  });
+
+  it('preserves errors before the first database access', async () => {
+    const { c } = context();
+    await expect(prismaMiddleware(c, async () => { throw new Error('handler failed'); })).rejects.toThrow('handler failed');
+    expect(mocks.create).not.toHaveBeenCalled();
   });
 });
