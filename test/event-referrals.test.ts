@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { PGlite } from '@electric-sql/pglite';
 import { Prisma } from '@prisma/client';
 import { expect, it, vi } from 'vitest';
-import { recordEventReferral, referralCounts, referralLeaderboard } from '../src/worker/event-referrals';
+import { publicReferralLeaderboard, recordEventReferral, referralCounts, referralLeaderboard } from '../src/worker/event-referrals';
 
 it('attributes a registration to the most recent eligible link', async () => {
   const self = '00000000-0000-4000-8000-000000000001';
@@ -25,13 +25,14 @@ it('counts distinct registrations by status and removes a withdrawn registration
   const db = new PGlite();
   try {
     await db.exec(`
-      CREATE TABLE "User" (id text PRIMARY KEY, name text);
+      CREATE TABLE "User" (id text PRIMARY KEY, name text, "profileAvatar" text);
       CREATE TABLE "event" (id text PRIMARY KEY);
       CREATE TABLE "userEvents" (
         "userId" text, "eventId" text, "approvalStatus" text, "paymentStatus" text,
         "checkedInAt" timestamp, PRIMARY KEY ("userId", "eventId")
       );
-      INSERT INTO "User" VALUES ('p', 'Priya'), ('r', 'Rahul'), ('a', 'A'), ('b', 'B'), ('c', 'C');
+      INSERT INTO "User" (id, name) VALUES ('p', 'Priya'), ('r', 'Rahul'), ('a', 'A'), ('b', 'B'), ('c', 'C');
+      UPDATE "User" SET "profileAvatar" = 'https://example.com/priya.jpg' WHERE id = 'p';
       INSERT INTO "event" VALUES ('e'), ('other');
       INSERT INTO "userEvents" VALUES
         ('p', 'e', 'approved', 'CONFIRMED', NULL),
@@ -58,6 +59,9 @@ it('counts distinct registrations by status and removes a withdrawn registration
     expect(await referralCounts(queryAdapter, 'e', 'p')).toEqual({ submitted: 2, pending: 1, approved: 1, checkedIn: 1 });
     expect(await referralCounts(queryAdapter, 'e')).toEqual({ submitted: 3, pending: 2, approved: 1, checkedIn: 1 });
     expect((await referralLeaderboard(queryAdapter, 'e')).map(row => row.name)).toEqual(['Priya', 'Rahul']);
+    expect(await publicReferralLeaderboard(queryAdapter, 'e')).toEqual([
+      { name: 'Priya', avatarUrl: 'https://example.com/priya.jpg', confirmed: 1 },
+    ]);
 
     await db.exec(`UPDATE "userEvents" SET "paymentStatus" = 'CONFIRMED' WHERE "userId" = 'b' AND "eventId" = 'e'`);
     expect(await referralCounts(queryAdapter, 'e', 'p')).toEqual({ submitted: 2, pending: 0, approved: 2, checkedIn: 1 });
