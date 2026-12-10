@@ -255,6 +255,56 @@ router.post('/club', authMiddleware, async (c) => {
 });
 
 // ═══════════════════════════════════════════════════════════════
+// Rename a club and update denormalized names used by members, events and posts.
+router.put('/:clubId/name', authMiddleware, rateLimiter(10), async (c) => {
+  const requestId = generateRequestId();
+  const clubId = c.req.param('clubId');
+  const prisma = c.get('prisma') as any;
+  let body: any;
+  try {
+    body = await c.req.json();
+  } catch {
+    return jsonError(c, requestId, 'Invalid JSON', 400);
+  }
+
+  const name = typeof body?.name === 'string' ? body.name.replace(/\s+/g, ' ').trim() : '';
+  if (name.length < 2 || name.length > 80) {
+    return jsonError(c, requestId, 'Club name must be between 2 and 80 characters', 400);
+  }
+
+  try {
+    const club = await founderClub(prisma, c.get('userId'), clubId);
+    if (!club) return jsonError(c, requestId, 'Only the club head can rename this club', 403);
+    if (name === club.name) return c.json({ msg: 'Club name is unchanged', name }, 200);
+
+    const duplicate = await prisma.clubs.findFirst({
+      where: {
+        id: { not: clubId },
+        collegeName: club.collegeName,
+        name: { equals: name, mode: 'insensitive' },
+      },
+      select: { id: true },
+    });
+    if (duplicate) {
+      return jsonError(c, requestId, 'A club with this name already exists at your college', 409);
+    }
+
+    await prisma.$transaction([
+      prisma.clubs.update({ where: { id: clubId }, data: { name } }),
+      prisma.user.updateMany({ where: { clubId }, data: { clubName: name } }),
+      prisma.event.updateMany({ where: { clubId }, data: { clubName: name } }),
+      prisma.createPost.updateMany({ where: { collegeId: club.collegeId }, data: { clubName: name } }),
+    ]);
+    return c.json({ msg: 'Club name updated', name, requestId }, 200);
+  } catch (err: any) {
+    if (err?.code === 'P2025') return jsonError(c, requestId, 'Club not found', 404);
+    if (err?.code === 'P2002') {
+      return jsonError(c, requestId, 'A club with this name already exists at your college', 409);
+    }
+    return jsonError(c, requestId, 'Could not update club name', 500, err);
+  }
+});
+
 // Core team: add by email + pending invites. Club head (founder) only,
 // enforced here on the server.
 // ═══════════════════════════════════════════════════════════════
