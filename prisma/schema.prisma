@@ -786,3 +786,10 @@ model WelcomeEmailDelivery {
   clerkId String @id
   welcome_sent Boolean @default(false)
 }
+
+/// Addresses that opted out of product and event email. One-click and the
+/// footer link both land here; every marketing send checks it first.
+model EmailUnsubscribe {
+  email     String   @id
+  createdAt DateTime @default(now())
+}

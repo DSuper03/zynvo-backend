@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { Webhook } from 'svix';
 import type { HonoEnv } from '../types';
 import { createEmailSender } from '../lib/email';
+import { unsubscribeUrl } from '../lib/unsubscribe';
 import { welcomeEmail } from '../emails/welcome';
 
 type CreatedUser = {
@@ -44,16 +45,21 @@ router.post('/clerk', async (c) => {
       let stage = 'template';
       try {
         const firstName = data.first_name?.trim() || 'there';
-        const template = welcomeEmail(firstName, env.PLAY_STORE_URL || '');
+        const template = welcomeEmail(
+          firstName,
+          env.PLAY_STORE_URL || '',
+          await unsubscribeUrl(email, env)
+        );
         // Claim before contacting the provider: concurrent deliveries cannot both send.
         stage = 'claim';
         const claimed =
           await db.$executeRaw`INSERT INTO "WelcomeEmailDelivery" ("clerkId", "welcome_sent") VALUES (${data.id}, false) ON CONFLICT ("clerkId") DO NOTHING`;
         if (!claimed) return;
         stage = 'send';
-        await createEmailSender(env)({
+        await createEmailSender(env, db)({
           to: email,
           toName: firstName,
+          marketing: true,
           ...template,
         });
         stage = 'mark_sent';
