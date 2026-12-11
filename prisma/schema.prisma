@@ -200,7 +200,7 @@ model speakers {
 }
 
 model event {
-  chatEnabled Boolean @default(false)
+  chatEnabled Boolean @default(true)
   chatMessages EventChatMessage[]
   coHosts EventCoHost[]
   id                   String              @id @default(uuid())

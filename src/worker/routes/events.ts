@@ -8,6 +8,7 @@ import { authMiddleware, clubHeadAuthMiddleware, adminCoreAuthMiddleware, specif
 import { generateRequestId, jsonError } from '../utils/response';
 import { withRetry } from '../utils/retry';
 import { countTags, normalizeTag, parseTags } from '../eventTags';
+import { moderateLobbyMessage } from '../lobby-moderation';
 import { logger } from '../logger';
 import { collegeKey, sameCollege, isPlaceholderCollege } from '../utils/college';
 import { createNotification, sendToMany } from '../utils/notification';
@@ -315,7 +316,7 @@ router.post('/event', authMiddleware, clubHeadAuthMiddleware, async (c) => {
         maxParticipants: capacity,
         acceptanceBased: !!body.acceptanceBased,
         coreTeamOnly: parsedData.data.coreTeamOnly ?? false,
-        chatEnabled: parsedData.data.chatEnabled ?? false,
+        chatEnabled: parsedData.data.chatEnabled ?? true,
         tags: tagResult.tags,
         customQuestions: parsedData.data.customQuestions ? {
           create: parsedData.data.customQuestions.map((q, index) => ({
@@ -525,11 +526,11 @@ router.use('/event/:id/chat', authMiddleware, async (c, next) => {
     select: {
       club: { select: { founderEmail: true, coremember1: true, coremember2: true, coremember3: true } },
       chatEnabled: true, clubId: true, createdById: true,
-      attendees: { where: { userId, approvalStatus: 'approved' }, take: 1, select: { userId: true } },
+      attendees: { where: { userId, approvalStatus: { in: ['approved', 'pending', 'waitlisted'] } }, take: 1, select: { userId: true } },
       coHosts: { select: { userId: true } },
     },
   });
-  if (!event?.chatEnabled) return c.json({ msg: 'Event chat is closed.' }, 403);
+  if (!event?.chatEnabled) return c.json({ msg: 'The organiser has closed the Lobby.' }, 403);
   const hosts = new Set(event.coHosts.map(host => host.userId));
   const normalize = (email?: string | null) => email?.trim().toLowerCase();
   const founder = normalize(event.club.founderEmail);
@@ -543,7 +544,7 @@ router.use('/event/:id/chat', authMiddleware, async (c, next) => {
   });
   if (!event.attendees.length && !hosts.has(userId) && event.createdById !== userId &&
       !await isEventClubCoreMember(prisma, event.clubId, userId)) {
-    return c.json({ msg: 'Chat is for confirmed attendees and organizers.' }, 403);
+    return c.json({ msg: 'Register for the event to join its Lobby.' }, 403);
   }
   c.header('Cache-Control', 'private, no-store');
   await next();
@@ -572,11 +573,13 @@ router.get('/event/:id/chat', async (c) => {
 router.post('/event/:id/chat', async (c) => {
   const body = z.object({ text: z.string().trim().min(1).max(1000) }).strict().safeParse(await readJson(c));
   if (!body.success) return c.json({ msg: 'Send a text message of up to 1,000 characters.' }, 400);
+  const checked = await moderateLobbyMessage(c.env, body.data.text);
+  if (!checked) return c.json({ msg: 'Message checks are temporarily unavailable. Try again shortly.' }, 503);
   const message = await c.get('prisma').eventChatMessage.create({
-    data: { eventId: c.req.param('id'), userId: c.get('userId'), text: body.data.text },
+    data: { eventId: c.req.param('id'), userId: c.get('userId'), text: checked.text },
     select: chatMessageSelect,
   });
-  return c.json({ message: publicChatMessage(message, c.get('chatRoleFor')) }, 201);
+  return c.json({ message: publicChatMessage(message, c.get('chatRoleFor')), warning: checked.masked ? 'Part or all of your message was hidden for offensive content. Please keep the Lobby respectful.' : null }, 201);
 });
 
 router.get('/event/:id/organizer', authMiddleware, async (c) => {
