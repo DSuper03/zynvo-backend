@@ -76,26 +76,30 @@ export async function publishEvent(prisma: any, fcm: FcmConfig, eventId: string)
   return true;
 }
 
-/** Runs every minute: publishes scheduled events whose time has come. */
+/** Runs every five minutes: publishes scheduled events whose time has come. */
 export async function publishScheduledEvents(env: CFEnv, now = new Date()): Promise<void> {
   const prisma = createPrismaClient(env.HYPERDRIVE.connectionString);
-  const due = await prisma.event.findMany({
-    where: { publishAt: { not: null, lte: now } },
-    select: { id: true },
-    orderBy: { publishAt: 'asc' },
-    take: 25,
-  });
-  if (due.length === 0) return;
-  const fcm: FcmConfig = {
-    projectId: env.FIREBASE_PROJECT_ID,
-    clientEmail: env.FIREBASE_CLIENT_EMAIL,
-    privateKey: env.FIREBASE_PRIVATE_KEY,
-  };
-  for (const { id } of due) {
-    try {
-      if (await publishEvent(prisma, fcm, id)) logger.info('Scheduled event published', { eventId: id });
-    } catch (error: any) {
-      logger.error('Scheduled event publish failed', { eventId: id, error: String(error?.message ?? error) });
+  try {
+    const due = await prisma.event.findMany({
+      where: { publishAt: { not: null, lte: now } },
+      select: { id: true },
+      orderBy: { publishAt: 'asc' },
+      take: 25,
+    });
+    if (due.length === 0) return;
+    const fcm: FcmConfig = {
+      projectId: env.FIREBASE_PROJECT_ID,
+      clientEmail: env.FIREBASE_CLIENT_EMAIL,
+      privateKey: env.FIREBASE_PRIVATE_KEY,
+    };
+    for (const { id } of due) {
+      try {
+        if (await publishEvent(prisma, fcm, id)) logger.info('Scheduled event published', { eventId: id });
+      } catch (error: any) {
+        logger.error('Scheduled event publish failed', { eventId: id, error: String(error?.message ?? error) });
+      }
     }
+  } finally {
+    await prisma.$disconnect().catch(() => {});
   }
 }

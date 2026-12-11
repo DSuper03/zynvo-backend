@@ -182,7 +182,7 @@ export default {
   },
   // Daily digest stays on its 03:30 UTC cron. The hourly cron reminds organizers
   // and announces app updates. The every-minute cron runs Campus Drop, lunch
-  // alerts, scheduled event publishing and "registration is open" reminders.
+  // alerts. The five-minute cron handles scheduled publishing and registration reminders.
   async scheduled(event: ScheduledController, env: CFEnv, ctx: ExecutionContext) {
     if (env.MAINTENANCE_MODE === 'true') {
       logger.info('Scheduled work skipped during maintenance');
@@ -191,16 +191,6 @@ export default {
     if (event.cron === '* * * * *') {
       ctx.waitUntil(deliverKolkataLunchAlerts(env).catch(() => logger.warn('Kolkata lunchtime queue failed')));
       ctx.waitUntil(
-        publishScheduledEvents(env).catch((err: any) =>
-          logger.error('Scheduled event publishing failed', { error: String(err?.message ?? err) }),
-        ),
-      );
-      ctx.waitUntil(
-        sendRegistrationOpenReminders(env).catch((err: any) =>
-          logger.error('Registration open reminders failed', { error: String(err?.message ?? err) }),
-        ),
-      );
-      ctx.waitUntil(
         runCampusDrop(env).catch((err: any) =>
           raiseAlert(env, {
             key: 'campus-drop-failed',
@@ -208,6 +198,19 @@ export default {
             detail: String(err?.message ?? err),
             source: 'cron',
           }),
+        ),
+      );
+      return;
+    }
+    if (event.cron === '*/5 * * * *') {
+      ctx.waitUntil(
+        publishScheduledEvents(env).catch((err: any) =>
+          logger.error('Scheduled event publishing failed', { error: String(err?.message ?? err) }),
+        ),
+      );
+      ctx.waitUntil(
+        sendRegistrationOpenReminders(env).catch((err: any) =>
+          logger.error('Registration open reminders failed', { error: String(err?.message ?? err) }),
         ),
       );
       return;

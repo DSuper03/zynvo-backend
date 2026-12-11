@@ -134,11 +134,13 @@ router.get('/', authMiddleware, async (c) => {
   const skip = (page - 1) * limit;
   const prisma = c.get('prisma') as any;
   try {
-    const [notifications, total, unreadCount] = await Promise.all([
+    const [notifications, counts] = await Promise.all([
       prisma.notification.findMany({ where: { userId }, orderBy: { createdAt: 'desc' }, skip, take: limit }),
-      prisma.notification.count({ where: { userId } }),
-      prisma.notification.count({ where: { userId, read: false } }),
+      // One aggregate returns both counts instead of two separate SQL queries.
+      prisma.notification.groupBy({ by: ['read'], where: { userId }, _count: { _all: true } }),
     ]);
+    const total = counts.reduce((sum: number, row: { _count: { _all: number } }) => sum + row._count._all, 0);
+    const unreadCount = counts.find((row: { read: boolean }) => !row.read)?._count._all ?? 0;
     return c.json({ msg: 'notifications fetched', notifications, unreadCount, total, totalPages: Math.ceil(total / limit), page, limit }, 200);
   } catch (err: any) {
     return jsonError(c, requestId, 'error fetching notifications', 500, err);
