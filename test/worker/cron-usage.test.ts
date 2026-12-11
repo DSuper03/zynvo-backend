@@ -21,30 +21,21 @@ async function run(cron: string, maintenance = false) {
 }
 
 describe('database polling schedule', () => {
-  it('keeps minute-sensitive jobs running without polling the event tables', async () => {
+  it('preserves minute scheduling for publishing and short registration windows', async () => {
     await run('* * * * *');
     expect(jobs.drop).toHaveBeenCalledOnce();
     expect(jobs.lunch).toHaveBeenCalledOnce();
-    expect(jobs.publish).not.toHaveBeenCalled();
-    expect(jobs.reminders).not.toHaveBeenCalled();
-  });
-
-  it('runs publishing and registration reminders on the five-minute trigger', async () => {
-    await run('*/5 * * * *');
     expect(jobs.publish).toHaveBeenCalledOnce();
     expect(jobs.reminders).toHaveBeenCalledOnce();
-    expect(jobs.drop).not.toHaveBeenCalled();
-    expect(jobs.lunch).not.toHaveBeenCalled();
   });
 
   it('preserves the maintenance gate', async () => {
-    await run('*/5 * * * *', true);
+    await run('* * * * *', true);
     for (const job of Object.values(jobs)) expect(job).not.toHaveBeenCalled();
   });
 
-  it('configures both triggers in Wrangler', () => {
+  it('preserves the minute trigger in Wrangler', () => {
     const config = readFileSync(new URL('../../wrangler.toml', import.meta.url), 'utf8');
-    expect(config).toMatch(/crons\s*=\s*\[[^\]]*"\*\/5 \* \* \* \*"/);
     expect(config).toMatch(/crons\s*=\s*\[[^\]]*"\* \* \* \* \*"/);
   });
 });

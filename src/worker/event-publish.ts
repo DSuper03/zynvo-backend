@@ -76,7 +76,7 @@ export async function publishEvent(prisma: any, fcm: FcmConfig, eventId: string)
   return true;
 }
 
-/** Runs every five minutes: publishes scheduled events whose time has come. */
+/** Runs every minute: publishes scheduled events whose time has come. */
 export async function publishScheduledEvents(env: CFEnv, now = new Date()): Promise<void> {
   const prisma = createPrismaClient(env.HYPERDRIVE.connectionString);
   try {

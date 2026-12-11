@@ -36,7 +36,7 @@ export function acceptsRegistrationReminders(event: ReminderEvent, now = Date.no
   return opens !== null && now < opens;
 }
 
-/** Runs every five minutes. Tells people who tapped "Notify me" that registration opened. */
+/** Runs every minute. Tells people who tapped "Notify me" that registration opened. */
 export async function sendRegistrationOpenReminders(env: CFEnv, now = Date.now()): Promise<void> {
   const prisma = createPrismaClient(env.HYPERDRIVE.connectionString);
   try {

@@ -25,6 +25,7 @@ import { runCampusDrop } from './campus-drop/run';
 import { backfillAllUsersTopic } from './push-topic-backfill';
 import { publishScheduledEvents } from './event-publish';
 import { sendRegistrationOpenReminders } from './registration-reminders';
+import { newQueryCounts, runWithQueryCount, emitQueryCounts, queryMetricsEnabled } from './query-counter';
 
 // ── Route imports ─────────────────────────────────────────────
 import authRouter from './routes/auth';
@@ -146,6 +147,18 @@ function describeThrown(err: unknown): string {
   return `non-Error thrown (${typeof err}${err && typeof err === 'object' ? `, ${(err as any).constructor?.name}` : ''}): ${json || String(err)}`.slice(0, 1200);
 }
 
+/** Counts the statements a scheduled job runs and logs them as `db.queries`. */
+function countedJob(name: string, env: CFEnv, job: () => Promise<unknown>): Promise<unknown> {
+  const counts = queryMetricsEnabled(env) ? newQueryCounts() : undefined;
+  return runWithQueryCount(counts, async () => {
+    try {
+      return await job();
+    } finally {
+      emitQueryCounts(counts, { route: `cron:${name}` });
+    }
+  });
+}
+
 export default {
   // Hono handles errors inside routes (onError → 500 JSON), but anything that
   // escapes it (e.g. a non-Error throw, which Hono re-throws) used to surface
@@ -182,16 +195,30 @@ export default {
   },
   // Daily digest stays on its 03:30 UTC cron. The hourly cron reminds organizers
   // and announces app updates. The every-minute cron runs Campus Drop, lunch
-  // alerts. The five-minute cron handles scheduled publishing and registration reminders.
+  // alerts, scheduled event publishing and "registration is open" reminders.
   async scheduled(event: ScheduledController, env: CFEnv, ctx: ExecutionContext) {
     if (env.MAINTENANCE_MODE === 'true') {
       logger.info('Scheduled work skipped during maintenance');
       return;
     }
     if (event.cron === '* * * * *') {
-      ctx.waitUntil(deliverKolkataLunchAlerts(env).catch(() => logger.warn('Kolkata lunchtime queue failed')));
       ctx.waitUntil(
-        runCampusDrop(env).catch((err: any) =>
+        countedJob('kolkata-lunch', env, () => deliverKolkataLunchAlerts(env)).catch(() =>
+          logger.warn('Kolkata lunchtime queue failed'),
+        ),
+      );
+      ctx.waitUntil(
+        countedJob('scheduled-publish', env, () => publishScheduledEvents(env)).catch((err: any) =>
+          logger.error('Scheduled event publishing failed', { error: String(err?.message ?? err) }),
+        ),
+      );
+      ctx.waitUntil(
+        countedJob('registration-reminders', env, () => sendRegistrationOpenReminders(env)).catch((err: any) =>
+          logger.error('Registration open reminders failed', { error: String(err?.message ?? err) }),
+        ),
+      );
+      ctx.waitUntil(
+        countedJob('campus-drop', env, () => runCampusDrop(env)).catch((err: any) =>
           raiseAlert(env, {
             key: 'campus-drop-failed',
             title: 'Campus Drop failed',
@@ -202,22 +229,9 @@ export default {
       );
       return;
     }
-    if (event.cron === '*/5 * * * *') {
-      ctx.waitUntil(
-        publishScheduledEvents(env).catch((err: any) =>
-          logger.error('Scheduled event publishing failed', { error: String(err?.message ?? err) }),
-        ),
-      );
-      ctx.waitUntil(
-        sendRegistrationOpenReminders(env).catch((err: any) =>
-          logger.error('Registration open reminders failed', { error: String(err?.message ?? err) }),
-        ),
-      );
-      return;
-    }
     if (event.cron === '30 3 * * *') {
       ctx.waitUntil(
-        sendDailyDigest(env).catch((err: any) =>
+        countedJob('daily-digest', env, () => sendDailyDigest(env)).catch((err: any) =>
           raiseAlert(env, {
             key: 'daily-digest-failed',
             title: 'Daily digest failed',
@@ -228,20 +242,24 @@ export default {
       );
     }
     ctx.waitUntil(
-      remindOrganizersOfPendingApprovals(env).catch((err: any) =>
+      countedJob('pending-approvals', env, () => remindOrganizersOfPendingApprovals(env)).catch((err: any) =>
         logger.error('Pending registration reminder failed', { error: String(err?.message ?? err) }),
       ),
     );
     if (event.cron === '0 * * * *') {
-      ctx.waitUntil(scanKolkataEvents(env).catch(() => logger.warn('Kolkata calendar scan failed')));
+      ctx.waitUntil(
+        countedJob('kolkata-scan', env, () => scanKolkataEvents(env)).catch(() =>
+          logger.warn('Kolkata calendar scan failed'),
+        ),
+      );
     }
     ctx.waitUntil(
-      announceLiveAppUpdate(env).catch((err: any) =>
+      countedJob('app-update', env, () => announceLiveAppUpdate(env)).catch((err: any) =>
         logger.error('App update announcement failed', { error: String(err?.message ?? err) }),
       ),
     );
     ctx.waitUntil(
-      backfillAllUsersTopic(env).catch((error) =>
+      countedJob('push-backfill', env, () => backfillAllUsersTopic(env)).catch((error) =>
         logger.error('Push topic backfill failed', { error: String(error) }),
       ),
     );
