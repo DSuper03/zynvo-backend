@@ -63,7 +63,10 @@ export type CFEnv = {
 };
 
 // ── Variables set by middleware within a single request ────────
+export type ChatRole = 'Club founder' | 'Organiser' | 'Core team' | 'Attendee';
+
 export type HonoVariables = {
+  chatRoleFor: (author: { id: string; email: string }) => ChatRole;
   userId: string;
   isVerified: boolean;
   userEmail: string;

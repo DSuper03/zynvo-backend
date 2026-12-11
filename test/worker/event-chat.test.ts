@@ -5,10 +5,10 @@ import type { HonoEnv } from '../../src/worker/types';
 import events from '../../src/worker/routes/events';
 
 function fixture(enabled: boolean, attending: boolean) {
-  const message = { id: 12, text: 'Meet at the gate', author: { name: 'Sam', id: 'u' } };
+  const message = { id: 12, text: 'Meet at the gate', author: { name: 'Sam', id: 'u', email: 'guest@example.test' } };
   const db = {
     event: { findUnique: vi.fn().mockResolvedValue({
-      chatEnabled: enabled, createdById: 'host', clubId: 'c', attendees: attending ? [{ userId: 'u' }] : [], coHosts: [],
+      club: { founderEmail: 'host@example.test' }, chatEnabled: enabled, createdById: 'host', clubId: 'c', attendees: attending ? [{ userId: 'u' }] : [], coHosts: [],
     }) },
     user: { findUnique: vi.fn().mockResolvedValue({ email: 'guest@example.test' }) },
     clubs: { findUnique: vi.fn().mockResolvedValue({ founderEmail: 'host@example.test' }) },
@@ -47,4 +47,15 @@ it('accepts only text from a confirmed attendee and returns the conversation', a
   const response = await request();
   expect(response.status).toBe(200);
   expect(await response.json()).toMatchObject({ messages: [{ id: 12 }], before: null });
+});
+
+it.each([
+  ['host@example.test', 'u', 'Club founder'],
+  ['guest@example.test', 'host', 'Organiser'],
+  ['guest@example.test', 'u', 'Attendee'],
+])('labels senders by event role and omits their email', async (email, id, role) => {
+  const { request, db } = fixture(true, true);
+  db.eventChatMessage.findMany.mockResolvedValue([{ id: 1, author: { id, email, name: 'Sam' } }]);
+  const result = await (await request()).json() as { messages: { author: unknown }[] };
+  expect(result.messages[0].author).toEqual({ id, name: 'Sam', role });
 });

@@ -523,13 +523,25 @@ router.use('/event/:id/chat', authMiddleware, async (c, next) => {
   const event = await prisma.event.findUnique({
     where: { id: eventId },
     select: {
+      club: { select: { founderEmail: true, coremember1: true, coremember2: true, coremember3: true } },
       chatEnabled: true, clubId: true, createdById: true,
       attendees: { where: { userId, approvalStatus: 'approved' }, take: 1, select: { userId: true } },
-      coHosts: { where: { userId }, take: 1, select: { userId: true } },
+      coHosts: { select: { userId: true } },
     },
   });
   if (!event?.chatEnabled) return c.json({ msg: 'Event chat is closed.' }, 403);
-  if (!event.attendees.length && !event.coHosts.length && event.createdById !== userId &&
+  const hosts = new Set(event.coHosts.map(host => host.userId));
+  const normalize = (email?: string | null) => email?.trim().toLowerCase();
+  const founder = normalize(event.club.founderEmail);
+  const core = [event.club.coremember1, event.club.coremember2, event.club.coremember3].map(normalize);
+  c.set('chatRoleFor', author => {
+    const email = normalize(author.email);
+    if (email && email === founder) return 'Club founder';
+    if (author.id === event.createdById || hosts.has(author.id)) return 'Organiser';
+    if (email && core.includes(email)) return 'Core team';
+    return 'Attendee';
+  });
+  if (!event.attendees.length && !hosts.has(userId) && event.createdById !== userId &&
       !await isEventClubCoreMember(prisma, event.clubId, userId)) {
     return c.json({ msg: 'Chat is for confirmed attendees and organizers.' }, 403);
   }
@@ -538,8 +550,13 @@ router.use('/event/:id/chat', authMiddleware, async (c, next) => {
 });
 
 const chatMessageSelect = {
-  id: true, text: true, createdAt: true, author: { select: { id: true, name: true } },
+  id: true, text: true, createdAt: true, author: { select: { id: true, name: true, email: true } },
 } as const;
+
+function publicChatMessage(message: Prisma.EventChatMessageGetPayload<{ select: typeof chatMessageSelect }>, roleFor: HonoEnv['Variables']['chatRoleFor']) {
+  const { id, name } = message.author;
+  return { ...message, author: { id, name, role: roleFor(message.author) } };
+}
 
 router.get('/event/:id/chat', async (c) => {
   const cursor = z.coerce.number().int().positive().max(2147483647).optional().safeParse(c.req.query('before'));
@@ -548,7 +565,7 @@ router.get('/event/:id/chat', async (c) => {
     where: { eventId: c.req.param('id'), id: { lt: cursor.data } },
     select: chatMessageSelect, orderBy: { id: 'desc' }, take: 41,
   });
-  const messages = rows.slice(0, 40).reverse();
+  const messages = rows.slice(0, 40).reverse().map(row => publicChatMessage(row, c.get('chatRoleFor')));
   return c.json({ messages, before: rows.length > 40 ? messages[0].id : null });
 });
 
@@ -559,7 +576,7 @@ router.post('/event/:id/chat', async (c) => {
     data: { eventId: c.req.param('id'), userId: c.get('userId'), text: body.data.text },
     select: chatMessageSelect,
   });
-  return c.json({ message }, 201);
+  return c.json({ message: publicChatMessage(message, c.get('chatRoleFor')) }, 201);
 });
 
 router.get('/event/:id/organizer', authMiddleware, async (c) => {
