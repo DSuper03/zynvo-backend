@@ -1,0 +1,9 @@
+ALTER TABLE "event" ADD COLUMN "chatEnabled" BOOLEAN NOT NULL DEFAULT false;
+CREATE TABLE "EventChatMessage" (
+  "id" SERIAL PRIMARY KEY,
+  "eventId" TEXT NOT NULL REFERENCES "event"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+  "userId" TEXT NOT NULL REFERENCES "User"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+  "text" TEXT NOT NULL,
+  "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX "EventChatMessage_eventId_id_idx" ON "EventChatMessage"("eventId", "id");

@@ -100,6 +100,7 @@ const EventSchema = z.object({
   publishAt: z.string().nullable().optional(),
   draft: z.boolean().optional(),
   maxParticipants: z.union([z.number(), z.string()]).optional().nullable(),
+  chatEnabled: z.boolean().optional(),
   coreTeamOnly: z.boolean().optional(),
   tags: z.union([z.array(z.string()), z.string()]).optional(),
   customQuestions: z.array(z.object({
@@ -182,7 +183,7 @@ router.get('/event/:id', async (c) => {
   const eventId = c.req.param('id');
   const prisma = c.get('prisma');
   try {
-    const response = await prisma.event.findUnique({ where: { id: eventId }, select: { ...eventSelectBase, createdById: true } });
+    const response = await prisma.event.findUnique({ where: { id: eventId }, select: { ...eventSelectBase, chatEnabled: true, createdById: true } });
     if (!response) return jsonError(c, requestId, 'no such event', 404);
     if (response.applicationStatus === 'draft' || isScheduled(response)) {
       // Only the people running a draft or scheduled event can see it before it goes live.
@@ -314,6 +315,7 @@ router.post('/event', authMiddleware, clubHeadAuthMiddleware, async (c) => {
         maxParticipants: capacity,
         acceptanceBased: !!body.acceptanceBased,
         coreTeamOnly: parsedData.data.coreTeamOnly ?? false,
+        chatEnabled: parsedData.data.chatEnabled ?? false,
         tags: tagResult.tags,
         customQuestions: parsedData.data.customQuestions ? {
           create: parsedData.data.customQuestions.map((q, index) => ({
@@ -513,6 +515,52 @@ const managesEventClub = async (prisma: any, eventId: string, userId: string) =>
     .some((member: string | null) => member?.trim().toLowerCase() === email));
   return { user, event, manager, allowed: manager || Boolean(event.coHosts?.length) };
 };
+
+router.use('/event/:id/chat', authMiddleware, async (c, next) => {
+  const prisma = c.get('prisma');
+  const eventId = c.req.param('id')!;
+  const userId = c.get('userId');
+  const event = await prisma.event.findUnique({
+    where: { id: eventId },
+    select: {
+      chatEnabled: true, clubId: true, createdById: true,
+      attendees: { where: { userId, approvalStatus: 'approved' }, take: 1, select: { userId: true } },
+      coHosts: { where: { userId }, take: 1, select: { userId: true } },
+    },
+  });
+  if (!event?.chatEnabled) return c.json({ msg: 'Event chat is closed.' }, 403);
+  if (!event.attendees.length && !event.coHosts.length && event.createdById !== userId &&
+      !await isEventClubCoreMember(prisma, event.clubId, userId)) {
+    return c.json({ msg: 'Chat is for confirmed attendees and organizers.' }, 403);
+  }
+  c.header('Cache-Control', 'private, no-store');
+  await next();
+});
+
+const chatMessageSelect = {
+  id: true, text: true, createdAt: true, author: { select: { id: true, name: true } },
+} as const;
+
+router.get('/event/:id/chat', async (c) => {
+  const cursor = z.coerce.number().int().positive().max(2147483647).optional().safeParse(c.req.query('before'));
+  if (!cursor.success) return c.json({ msg: 'Invalid message cursor.' }, 400);
+  const rows = await c.get('prisma').eventChatMessage.findMany({
+    where: { eventId: c.req.param('id'), id: { lt: cursor.data } },
+    select: chatMessageSelect, orderBy: { id: 'desc' }, take: 41,
+  });
+  const messages = rows.slice(0, 40).reverse();
+  return c.json({ messages, before: rows.length > 40 ? messages[0].id : null });
+});
+
+router.post('/event/:id/chat', async (c) => {
+  const body = z.object({ text: z.string().trim().min(1).max(1000) }).strict().safeParse(await readJson(c));
+  if (!body.success) return c.json({ msg: 'Send a text message of up to 1,000 characters.' }, 400);
+  const message = await c.get('prisma').eventChatMessage.create({
+    data: { eventId: c.req.param('id'), userId: c.get('userId'), text: body.data.text },
+    select: chatMessageSelect,
+  });
+  return c.json({ message }, 201);
+});
 
 router.get('/event/:id/organizer', authMiddleware, async (c) => {
   const eventId = c.req.param('id');
@@ -1449,13 +1497,16 @@ const UPDATABLE_EVENT_FIELDS = [
   'applicationStartDate', 'applicationEndDate', 'collegeStudentsOnly',
   'contactEmail', 'contactPhone', 'participationFee', 'posterUrl',
   'link1', 'link2', 'link3', 'whatsappLink', 'qrCodeUrl', 'maxParticipants',
-  'eventHeaderImage', 'Form', 'Fees', 'desiredSponsors', 'acceptanceBased', 'isPaid', 'coreTeamOnly',
+  'eventHeaderImage', 'Form', 'Fees', 'desiredSponsors', 'acceptanceBased', 'isPaid', 'coreTeamOnly', 'chatEnabled',
 ];
 
-router.put('/event/:id', authMiddleware, specificClubHeadAuthMiddleware, async (c) => {
+router.put('/event/:eventId', authMiddleware, specificClubHeadAuthMiddleware, async (c) => {
   const requestId = generateRequestId();
-  const eventId = c.req.param('id');
+  const eventId = c.req.param('eventId');
   const body = await readJson(c);
+  if ('chatEnabled' in body && typeof body.chatEnabled !== 'boolean') {
+    return jsonError(c, requestId, 'chatEnabled must be a boolean', 400);
+  }
   if ('coreTeamOnly' in body && typeof body.coreTeamOnly !== 'boolean') {
     return jsonError(c, requestId, 'coreTeamOnly must be a boolean', 400);
   }
