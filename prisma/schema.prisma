@@ -44,6 +44,7 @@ model User {
   club          clubs?         @relation(fields: [clubId], references: [id], onDelete: Cascade)
   event         event[]       @relation("EventCreator")
   eventAttended userEvents[]
+  eventReferralLinks EventReferralLink[]
   registrationAnswers RegistrationAnswer[]
   eventQueue eventQueue[]
   
@@ -248,6 +249,7 @@ model event {
   judges               judges[]
   speakers             speakers[]
   attendees            userEvents[]
+  referralCampaign     EventReferralCampaign?
   registrationReminders EventRegistrationReminder[]
   customQuestions      EventCustomQuestion[]
   registrationAnswers  RegistrationAnswer[]
@@ -312,10 +314,41 @@ model userEvents {
   checkedInById        String?
   event                event     @relation(fields: [eventId], references: [id], onDelete: Cascade)
   user                 User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  referral             EventReferralAttribution?
 
   @@id([userId, eventId])
   @@index([joinedAt, eventId])
   @@index([eventId])
+}
+
+model EventReferralCampaign {
+  eventId String @id
+  enabled Boolean @default(true)
+  event   event @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  links   EventReferralLink[]
+}
+
+model EventReferralLink {
+  eventId    String
+  referrerId String
+  code       String @unique @default(uuid())
+  campaign   EventReferralCampaign @relation(fields: [eventId], references: [eventId], onDelete: Cascade)
+  referrer   User @relation(fields: [referrerId], references: [id], onDelete: Cascade)
+  referrals  EventReferralAttribution[]
+
+  @@id([eventId, referrerId])
+  @@index([referrerId])
+}
+
+model EventReferralAttribution {
+  eventId    String
+  userId     String
+  referrerId String
+  registration userEvents @relation(fields: [userId, eventId], references: [userId, eventId], onDelete: Cascade)
+  link EventReferralLink @relation(fields: [eventId, referrerId], references: [eventId, referrerId], onDelete: Cascade)
+
+  @@id([userId, eventId])
+  @@index([eventId, referrerId])
 }
 
 model PostUpvote {

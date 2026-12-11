@@ -6,6 +6,7 @@ on:
       - 'src/**'
       - 'prisma/**'
       - 'test/leaderboard*.test.ts'
+      - 'test/event-referrals.test.ts'
       - 'package*.json'
       - 'tsconfig*.json'
       - '.github/workflows/leaderboard-check.yml'
@@ -45,3 +46,4 @@ jobs:
       - run: npm run type-check
       - run: npm run type-check:worker
       - run: npm run test:leaderboard
+      - run: npx vitest run test/event-referrals.test.ts

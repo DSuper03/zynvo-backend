@@ -6,6 +6,10 @@ import type { PrismaClient } from '@prisma/client';
 export type RateLimitBinding = { limit(options: { key: string }): Promise<{ success: boolean }> };
 
 export type CFEnv = {
+  /** Set false to disable SQL metrics, including query-event listeners. */
+  DB_QUERY_METRICS_ENABLED?: string;
+  /** Request sampling probability 0..1, default 0.1; >=20 statements always logged. */
+  DB_QUERY_SAMPLE_RATE?: string;
   ZEPTOMAIL_TOKEN?: string;
   CLERK_WEBHOOK_SECRET?: string;
   ZEPTOMAIL_API_URL?: string;
