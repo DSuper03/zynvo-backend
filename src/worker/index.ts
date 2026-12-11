@@ -25,7 +25,7 @@ import { runCampusDrop } from './campus-drop/run';
 import { backfillAllUsersTopic } from './push-topic-backfill';
 import { publishScheduledEvents } from './event-publish';
 import { sendRegistrationOpenReminders } from './registration-reminders';
-import { newQueryCounts, runWithQueryCount, topQueries } from './query-counter';
+import { newQueryCounts, runWithQueryCount, emitQueryCounts, queryMetricsEnabled } from './query-counter';
 
 // ── Route imports ─────────────────────────────────────────────
 import authRouter from './routes/auth';
@@ -148,15 +148,13 @@ function describeThrown(err: unknown): string {
 }
 
 /** Counts the statements a scheduled job runs and logs them as `db.queries`. */
-function countedJob(name: string, job: () => Promise<unknown>): Promise<unknown> {
-  const counts = newQueryCounts();
+function countedJob(name: string, env: CFEnv, job: () => Promise<unknown>): Promise<unknown> {
+  const counts = queryMetricsEnabled(env) ? newQueryCounts() : undefined;
   return runWithQueryCount(counts, async () => {
     try {
       return await job();
     } finally {
-      if (counts.total > 0) {
-        logger.info('db.queries', { route: `cron:${name}`, total: counts.total, top: topQueries(counts) });
-      }
+      emitQueryCounts(counts, { route: `cron:${name}` });
     }
   });
 }
@@ -205,22 +203,22 @@ export default {
     }
     if (event.cron === '* * * * *') {
       ctx.waitUntil(
-        countedJob('kolkata-lunch', () => deliverKolkataLunchAlerts(env)).catch(() =>
+        countedJob('kolkata-lunch', env, () => deliverKolkataLunchAlerts(env)).catch(() =>
           logger.warn('Kolkata lunchtime queue failed'),
         ),
       );
       ctx.waitUntil(
-        countedJob('scheduled-publish', () => publishScheduledEvents(env)).catch((err: any) =>
+        countedJob('scheduled-publish', env, () => publishScheduledEvents(env)).catch((err: any) =>
           logger.error('Scheduled event publishing failed', { error: String(err?.message ?? err) }),
         ),
       );
       ctx.waitUntil(
-        countedJob('registration-reminders', () => sendRegistrationOpenReminders(env)).catch((err: any) =>
+        countedJob('registration-reminders', env, () => sendRegistrationOpenReminders(env)).catch((err: any) =>
           logger.error('Registration open reminders failed', { error: String(err?.message ?? err) }),
         ),
       );
       ctx.waitUntil(
-        countedJob('campus-drop', () => runCampusDrop(env)).catch((err: any) =>
+        countedJob('campus-drop', env, () => runCampusDrop(env)).catch((err: any) =>
           raiseAlert(env, {
             key: 'campus-drop-failed',
             title: 'Campus Drop failed',
@@ -233,7 +231,7 @@ export default {
     }
     if (event.cron === '30 3 * * *') {
       ctx.waitUntil(
-        countedJob('daily-digest', () => sendDailyDigest(env)).catch((err: any) =>
+        countedJob('daily-digest', env, () => sendDailyDigest(env)).catch((err: any) =>
           raiseAlert(env, {
             key: 'daily-digest-failed',
             title: 'Daily digest failed',
@@ -244,24 +242,24 @@ export default {
       );
     }
     ctx.waitUntil(
-      countedJob('pending-approvals', () => remindOrganizersOfPendingApprovals(env)).catch((err: any) =>
+      countedJob('pending-approvals', env, () => remindOrganizersOfPendingApprovals(env)).catch((err: any) =>
         logger.error('Pending registration reminder failed', { error: String(err?.message ?? err) }),
       ),
     );
     if (event.cron === '0 * * * *') {
       ctx.waitUntil(
-        countedJob('kolkata-scan', () => scanKolkataEvents(env)).catch(() =>
+        countedJob('kolkata-scan', env, () => scanKolkataEvents(env)).catch(() =>
           logger.warn('Kolkata calendar scan failed'),
         ),
       );
     }
     ctx.waitUntil(
-      countedJob('app-update', () => announceLiveAppUpdate(env)).catch((err: any) =>
+      countedJob('app-update', env, () => announceLiveAppUpdate(env)).catch((err: any) =>
         logger.error('App update announcement failed', { error: String(err?.message ?? err) }),
       ),
     );
     ctx.waitUntil(
-      countedJob('push-backfill', () => backfillAllUsersTopic(env)).catch((error) =>
+      countedJob('push-backfill', env, () => backfillAllUsersTopic(env)).catch((error) =>
         logger.error('Push topic backfill failed', { error: String(error) }),
       ),
     );

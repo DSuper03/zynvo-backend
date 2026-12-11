@@ -1,44 +1,38 @@
-/**
- * Per-request / per-cron database query counts.
- *
- * Prisma's dashboard only reports a running total, so this tracks how many
- * statements each route or scheduled job runs and logs the result as JSON.
- * Workers Logs can then be grouped by `route` to find the real consumers.
- */
+/** Counts SQL query events, never query text, parameters or returned data. */
 import { AsyncLocalStorage } from 'node:async_hooks';
 
-export type QueryCounts = {
-  total: number;
-  byModel: Map<string, number>;
-};
-
-const store = new AsyncLocalStorage<QueryCounts>();
-
-export function newQueryCounts(): QueryCounts {
-  return { total: 0, byModel: new Map() };
+export type QueryCounts = { total: number; byStatement: Map<string, number> };
+const store = new AsyncLocalStorage<QueryCounts | undefined>();
+export const newQueryCounts = (): QueryCounts => ({ total: 0, byStatement: new Map() });
+export const runWithQueryCount = <T>(counts: QueryCounts | undefined, fn: () => T): T => store.run(counts, fn);
+export const queryMetricsEnabled = (env: { DB_QUERY_METRICS_ENABLED?: string }) => env.DB_QUERY_METRICS_ENABLED !== 'false';
+export function querySampleRate(env: { DB_QUERY_SAMPLE_RATE?: string }): number {
+  if (!env.DB_QUERY_SAMPLE_RATE?.trim()) return 0.1;
+  const rate = Number(env.DB_QUERY_SAMPLE_RATE);
+  return Number.isFinite(rate) && rate >= 0 && rate <= 1 ? rate : 0.1;
 }
 
-/** Called by the Prisma client for every statement, from whichever client. */
-export function recordQuery(model: string | undefined, operation: string): void {
+/** Capture this client's owning counter: event callbacks need not retain ALS. */
+export function sqlQueryObserver(): ((event: { query: string }) => void) | undefined {
   const counts = store.getStore();
-  if (!counts) return;
-  counts.total += 1;
-  const key = model ? `${model}.${operation}` : operation;
-  counts.byModel.set(key, (counts.byModel.get(key) ?? 0) + 1);
+  if (!counts) return undefined;
+  return (event) => {
+    // Fixed vocabulary avoids leaking SQL identifiers, literals or parameters.
+    const verb = /^\s*(SELECT|INSERT|UPDATE|DELETE|BEGIN|COMMIT|ROLLBACK|SET|WITH)\b/i.exec(event.query)?.[1]?.toUpperCase() ?? 'OTHER';
+    counts.total++;
+    counts.byStatement.set(verb, (counts.byStatement.get(verb) ?? 0) + 1);
+  };
 }
 
-/**
- * Runs `fn` with a counter attached. Promises it starts (including
- * `waitUntil` work) keep the same counter after `fn` resolves.
- */
-export function runWithQueryCount<T>(counts: QueryCounts, fn: () => T): T {
-  return store.run(counts, fn);
-}
-
-/** `["User.findUnique:7", "Post.findMany:2", ...]`, largest first. */
-export function topQueries(counts: QueryCounts, limit = 5): string[] {
-  return [...counts.byModel.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, limit)
-    .map(([name, calls]) => `${name}:${calls}`);
+/** One structured record. Telemetry failures must never fail application work. */
+export function emitQueryCounts(counts: QueryCounts | undefined, context: { route: string; method?: string; status?: number }, rate = 1): void {
+  if (!counts?.total) return;
+  const highVolume = counts.total >= 20;
+  if (!highVolume && Math.random() >= rate) return;
+  try {
+    console.log({ event: 'db.queries', unit: 'sql_statements_observed', ...context,
+      total: counts.total, statements: Object.fromEntries(counts.byStatement),
+      sampleRate: highVolume ? 1 : rate, samplingReason: highVolume ? 'high-volume' : 'random',
+    });
+  } catch { /* Observability cannot change query results or cleanup. */ }
 }

@@ -10,8 +10,7 @@ import type { MiddlewareHandler } from 'hono';
 import type { HonoEnv } from '../types';
 import { createPrismaClient } from '../db';
 import { logger } from '../logger';
-import { newQueryCounts, runWithQueryCount, topQueries } from '../query-counter';
-import { normalizePath } from './alerting';
+import { newQueryCounts, runWithQueryCount, emitQueryCounts, queryMetricsEnabled, querySampleRate } from '../query-counter';
 
 const disconnect = (prisma: ReturnType<typeof createPrismaClient>) =>
   prisma.$disconnect().catch((err: any) => {
@@ -34,18 +33,10 @@ export const prismaMiddleware: MiddlewareHandler<HonoEnv> = async (c, next) => {
   });
   c.set('prisma', lazy as any);
 
-  const counts = newQueryCounts();
-  // Only routes that actually hit the database produce a line; cache hits and
-  // rejected requests stay quiet.
-  const logQueries = () => {
-    if (counts.total === 0) return;
-    logger.info('db.queries', {
-      route: normalizePath(c.req.path),
-      method: c.req.method,
-      total: counts.total,
-      top: topQueries(counts),
-    });
-  };
+  const counts = queryMetricsEnabled(c.env) ? newQueryCounts() : undefined;
+  const logQueries = () => emitQueryCounts(counts, {
+    route: c.req.routePath || 'unmatched', method: c.req.method, status: c.res?.status,
+  }, querySampleRate(c.env));
 
   try {
     await runWithQueryCount(counts, next);
