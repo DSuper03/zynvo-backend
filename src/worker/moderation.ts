@@ -41,10 +41,11 @@ export function parseVerdict(output: unknown): ModerationResult | null {
     codes = Array.isArray(r.categories) ? r.categories.map(String) : [];
   } else if (typeof r === 'string') {
     const text = r.trim().toLowerCase();
-    safe = text.startsWith('safe');
-    codes = r.match(/S\d{1,2}/g) ?? [];
+    if (!/^(safe|unsafe)\b/.test(text)) return null;
+    safe = /^safe\b/.test(text);
+    codes = r.match(/S\d{1,2}/gi) ?? [];
   }
-  if (safe === undefined) return null;
+  if (safe === undefined || (!safe && !codes.length)) return null;
   const relevant = [...new Set(codes.map((c) => c.toUpperCase()))].filter((c) => c in CATEGORIES);
   return { flagged: !safe && relevant.length > 0, categories: relevant.map((c) => CATEGORIES[c]) };
 }
