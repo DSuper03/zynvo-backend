@@ -2,11 +2,16 @@
  * Middleware that gives this request its own Prisma client over Hyperdrive
  * and disconnects it once the request — including its waitUntil() background
  * work — is finished.
+ *
+ * It also counts the statements the request runs and logs them once, as
+ * `db.queries`, so the cost of each route is visible in Workers Logs.
  */
 import type { MiddlewareHandler } from 'hono';
 import type { HonoEnv } from '../types';
 import { createPrismaClient } from '../db';
 import { logger } from '../logger';
+import { newQueryCounts, runWithQueryCount, topQueries } from '../query-counter';
+import { normalizePath } from './alerting';
 
 const disconnect = (prisma: ReturnType<typeof createPrismaClient>) =>
   prisma.$disconnect().catch((err: any) => {
@@ -28,8 +33,22 @@ export const prismaMiddleware: MiddlewareHandler<HonoEnv> = async (c, next) => {
     },
   });
   c.set('prisma', lazy as any);
+
+  const counts = newQueryCounts();
+  // Only routes that actually hit the database produce a line; cache hits and
+  // rejected requests stay quiet.
+  const logQueries = () => {
+    if (counts.total === 0) return;
+    logger.info('db.queries', {
+      route: normalizePath(c.req.path),
+      method: c.req.method,
+      total: counts.total,
+      top: topQueries(counts),
+    });
+  };
+
   try {
-    await next();
+    await runWithQueryCount(counts, next);
   } finally {
     let ctx: { waitUntil(p: Promise<unknown>): void } | undefined;
     try {
@@ -39,9 +58,16 @@ export const prismaMiddleware: MiddlewareHandler<HonoEnv> = async (c, next) => {
     }
     const pending = ((ctx as any)?.pendingWork as Promise<unknown>[] | undefined) ?? [];
     if (ctx && pending.length > 0) {
-      ctx.waitUntil(Promise.allSettled([...pending]).then(() => prisma ? disconnect(prisma) : undefined));
-    } else if (prisma) {
-      await disconnect(prisma);
+      // Background work keeps the same counter, so log after it settles.
+      ctx.waitUntil(
+        Promise.allSettled([...pending]).then(() => {
+          logQueries();
+          return prisma ? disconnect(prisma) : undefined;
+        }),
+      );
+    } else {
+      logQueries();
+      if (prisma) await disconnect(prisma);
     }
   }
 };

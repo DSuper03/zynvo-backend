@@ -25,6 +25,7 @@ import { runCampusDrop } from './campus-drop/run';
 import { backfillAllUsersTopic } from './push-topic-backfill';
 import { publishScheduledEvents } from './event-publish';
 import { sendRegistrationOpenReminders } from './registration-reminders';
+import { newQueryCounts, runWithQueryCount, topQueries } from './query-counter';
 
 // ── Route imports ─────────────────────────────────────────────
 import authRouter from './routes/auth';
@@ -146,6 +147,20 @@ function describeThrown(err: unknown): string {
   return `non-Error thrown (${typeof err}${err && typeof err === 'object' ? `, ${(err as any).constructor?.name}` : ''}): ${json || String(err)}`.slice(0, 1200);
 }
 
+/** Counts the statements a scheduled job runs and logs them as `db.queries`. */
+function countedJob(name: string, job: () => Promise<unknown>): Promise<unknown> {
+  const counts = newQueryCounts();
+  return runWithQueryCount(counts, async () => {
+    try {
+      return await job();
+    } finally {
+      if (counts.total > 0) {
+        logger.info('db.queries', { route: `cron:${name}`, total: counts.total, top: topQueries(counts) });
+      }
+    }
+  });
+}
+
 export default {
   // Hono handles errors inside routes (onError → 500 JSON), but anything that
   // escapes it (e.g. a non-Error throw, which Hono re-throws) used to surface
@@ -189,19 +204,23 @@ export default {
       return;
     }
     if (event.cron === '* * * * *') {
-      ctx.waitUntil(deliverKolkataLunchAlerts(env).catch(() => logger.warn('Kolkata lunchtime queue failed')));
       ctx.waitUntil(
-        publishScheduledEvents(env).catch((err: any) =>
+        countedJob('kolkata-lunch', () => deliverKolkataLunchAlerts(env)).catch(() =>
+          logger.warn('Kolkata lunchtime queue failed'),
+        ),
+      );
+      ctx.waitUntil(
+        countedJob('scheduled-publish', () => publishScheduledEvents(env)).catch((err: any) =>
           logger.error('Scheduled event publishing failed', { error: String(err?.message ?? err) }),
         ),
       );
       ctx.waitUntil(
-        sendRegistrationOpenReminders(env).catch((err: any) =>
+        countedJob('registration-reminders', () => sendRegistrationOpenReminders(env)).catch((err: any) =>
           logger.error('Registration open reminders failed', { error: String(err?.message ?? err) }),
         ),
       );
       ctx.waitUntil(
-        runCampusDrop(env).catch((err: any) =>
+        countedJob('campus-drop', () => runCampusDrop(env)).catch((err: any) =>
           raiseAlert(env, {
             key: 'campus-drop-failed',
             title: 'Campus Drop failed',
@@ -214,7 +233,7 @@ export default {
     }
     if (event.cron === '30 3 * * *') {
       ctx.waitUntil(
-        sendDailyDigest(env).catch((err: any) =>
+        countedJob('daily-digest', () => sendDailyDigest(env)).catch((err: any) =>
           raiseAlert(env, {
             key: 'daily-digest-failed',
             title: 'Daily digest failed',
@@ -225,20 +244,24 @@ export default {
       );
     }
     ctx.waitUntil(
-      remindOrganizersOfPendingApprovals(env).catch((err: any) =>
+      countedJob('pending-approvals', () => remindOrganizersOfPendingApprovals(env)).catch((err: any) =>
         logger.error('Pending registration reminder failed', { error: String(err?.message ?? err) }),
       ),
     );
     if (event.cron === '0 * * * *') {
-      ctx.waitUntil(scanKolkataEvents(env).catch(() => logger.warn('Kolkata calendar scan failed')));
+      ctx.waitUntil(
+        countedJob('kolkata-scan', () => scanKolkataEvents(env)).catch(() =>
+          logger.warn('Kolkata calendar scan failed'),
+        ),
+      );
     }
     ctx.waitUntil(
-      announceLiveAppUpdate(env).catch((err: any) =>
+      countedJob('app-update', () => announceLiveAppUpdate(env)).catch((err: any) =>
         logger.error('App update announcement failed', { error: String(err?.message ?? err) }),
       ),
     );
     ctx.waitUntil(
-      backfillAllUsersTopic(env).catch((error) =>
+      countedJob('push-backfill', () => backfillAllUsersTopic(env)).catch((error) =>
         logger.error('Push topic backfill failed', { error: String(error) }),
       ),
     );
