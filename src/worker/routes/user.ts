@@ -15,6 +15,21 @@ const router = new Hono<HonoEnv>();
 const updateAvatarSchema = z.object({ profileAvatar: z.string().url() });
 const updateCollegeSchema = z.object({ collegeName: z.string().trim().min(2) });
 
+// A single scalar lookup for identity/college UI. No passes, posts or memberships.
+router.get('/getProfileSummary', authMiddleware, async (c) => {
+  c.header('Cache-Control', 'no-store');
+  const user = await c.get('prisma').user.findUnique({
+    where: { id: c.get('userId') },
+    select: {
+      id: true, name: true, email: true, profileAvatar: true,
+      collegeName: true, clubId: true, clubName: true,
+      year: true, course: true, isVerified: true,
+    },
+  });
+  if (!user) return jsonError(c, generateRequestId(), 'User not found', 404);
+  return c.json({ user });
+});
+
 // ── GET /getUser ──────────────────────────────────────────────
 
 router.get('/getUser', authMiddleware, async (c) => {
