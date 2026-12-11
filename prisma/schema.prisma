@@ -8,6 +8,7 @@ datasource db {
 }
 
 model User {
+  chatMessages EventChatMessage[]
   clubFollows ClubFollow[]
   registrationReminders EventRegistrationReminder[]
   eventCoHosts EventCoHost[]
@@ -199,6 +200,8 @@ model speakers {
 }
 
 model event {
+  chatEnabled Boolean @default(true)
+  chatMessages EventChatMessage[]
   coHosts EventCoHost[]
   id                   String              @id @default(uuid())
   EventName            String              @unique
@@ -265,6 +268,18 @@ model event {
   @@index([isPaid])
   @@index([startDate])
   @@index([createdAt])
+}
+
+model EventChatMessage {
+  id        Int      @id @default(autoincrement())
+  eventId   String
+  userId    String
+  text      String
+  createdAt DateTime @default(now())
+  event     event    @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  author    User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([eventId, id])
 }
 
 model eventAnnouncement {
