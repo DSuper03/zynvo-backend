@@ -126,6 +126,9 @@ cpu_ms = 30000
 [env.production]
 name = "zynvo-backend-worker"
 
+[env.production.ai]
+binding = "AI"
+
 [[env.production.hyperdrive]]
 binding = "HYPERDRIVE"
 id = "d3bf98caff8d4a0d947d08e8a070e320"
@@ -133,6 +136,9 @@ id = "d3bf98caff8d4a0d947d08e8a070e320"
 
 [env.staging]
 name = "zynvo-backend-worker-staging"
+
+[env.staging.ai]
+binding = "AI"
 
 [[env.staging.hyperdrive]]
 binding = "HYPERDRIVE"

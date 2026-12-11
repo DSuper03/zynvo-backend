@@ -32,12 +32,10 @@ export const prismaMiddleware: MiddlewareHandler<HonoEnv> = async (c, next) => {
     },
   });
   c.set('prisma', lazy as any);
-
   const counts = queryMetricsEnabled(c.env) ? newQueryCounts() : undefined;
   const logQueries = () => emitQueryCounts(counts, {
     route: c.req.routePath || 'unmatched', method: c.req.method, status: c.res?.status,
   }, querySampleRate(c.env));
-
   try {
     await runWithQueryCount(counts, next);
   } finally {
