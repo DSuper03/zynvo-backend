@@ -9,6 +9,7 @@ import { sendMail, escapeHtml, CONTACT_INBOX, DEFAULT_CONTACT_FROM } from '../ma
 import { logger } from '../logger';
 
 const router = new Hono<HonoEnv>();
+const FEEDBACK_INBOX = 'anirbanghosh060@gmail.com';
 
 // ── POST /contact — public contact form ───────────────────────
 
@@ -66,7 +67,7 @@ router.post('/feedback', authMiddleware, rateLimiter(5), async (c) => {
     try {
       if (c.env.ZEPTOMAIL_TOKEN) {
         await createEmailSender(c.env)({
-          to: CONTACT_INBOX,
+          to: FEEDBACK_INBOX,
           toName: 'ZynvoSocial Team',
           replyTo: user.email,
           subject: title,
@@ -80,7 +81,7 @@ router.post('/feedback', authMiddleware, rateLimiter(5), async (c) => {
         });
       } else {
         const sent = await sendMail(c.env, {
-          to: CONTACT_INBOX,
+          to: FEEDBACK_INBOX,
           from: c.env.SENDGRID_CONTACT_FROM ?? DEFAULT_CONTACT_FROM,
           subject: title,
           html,

@@ -1,7 +1,6 @@
 ﻿import { Hono } from 'hono';
 import { afterEach, expect, it, vi } from 'vitest';
 import contact from '../src/worker/routes/contact';
-import { CONTACT_INBOX } from '../src/worker/mail';
 
 vi.mock('../src/worker/middleware/auth', () => ({
   authMiddleware: async (c: any, next: () => Promise<void>) => { c.set('userId', 'u1'); await next(); },
@@ -30,7 +29,7 @@ it('sends feedback through ZeptoMail with the authenticated reply address', asyn
   vi.stubGlobal('fetch', send);
   expect((await submit({ ZEPTOMAIL_TOKEN: 'test' })).status).toBe(200);
   const message = JSON.parse(send.mock.calls[0][1].body);
-  expect(message.to[0].email_address.address).toBe(CONTACT_INBOX);
+  expect(message.to[0].email_address.address).toBe('anirbanghosh060@gmail.com');
   expect(message.reply_to[0].address).toBe('student@example.com');
   expect(message.htmlbody).toContain('&lt;details&gt;');
   expect(message.textbody).toContain('Add filters');
@@ -44,6 +43,8 @@ it('reports a provider rejection without sending twice', async () => {
 });
 
 it('keeps SendGrid-only deployments working', async () => {
-  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, { status: 202 })));
+  const send = vi.fn().mockResolvedValue(new Response(null, { status: 202 }));
+  vi.stubGlobal('fetch', send);
   expect((await submit({ SENDGRID_API_KEY: 'test' })).status).toBe(200);
+  expect(JSON.parse(send.mock.calls[0][1].body).personalizations[0].to[0].email).toBe('anirbanghosh060@gmail.com');
 });
