@@ -133,6 +133,11 @@ binding = "AI"
 binding = "HYPERDRIVE"
 id = "d3bf98caff8d4a0d947d08e8a070e320"
 
+# KV bindings are not inherited by environments; same namespace as top level.
+[[env.production.kv_namespaces]]
+binding = "ALERTS_KV"
+id = "0426a5fbadc74f9abd99e0318c0a025a"
+
 
 [env.staging]
 name = "zynvo-backend-worker-staging"
