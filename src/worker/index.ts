@@ -182,7 +182,8 @@ export default {
   },
   // Daily digest stays on its 03:30 UTC cron. The hourly cron reminds organizers
   // and announces app updates. The every-minute cron runs Campus Drop, lunch
-  // alerts, scheduled event publishing and "registration is open" reminders.
+  // alerts, scheduled event publishing and (every 5th minute) "registration is
+  // open" reminders.
   async scheduled(event: ScheduledController, env: CFEnv, ctx: ExecutionContext) {
     if (env.MAINTENANCE_MODE === 'true') {
       logger.info('Scheduled work skipped during maintenance');
@@ -195,11 +196,15 @@ export default {
           logger.error('Scheduled event publishing failed', { error: String(err?.message ?? err) }),
         ),
       );
-      ctx.waitUntil(
-        sendRegistrationOpenReminders(env).catch((err: any) =>
-          logger.error('Registration open reminders failed', { error: String(err?.message ?? err) }),
-        ),
-      );
+      // Every 5 minutes is soon enough for "registration is open" and costs a
+      // fifth of the database queries.
+      if (new Date(event.scheduledTime).getUTCMinutes() % 5 === 0) {
+        ctx.waitUntil(
+          sendRegistrationOpenReminders(env).catch((err: any) =>
+            logger.error('Registration open reminders failed', { error: String(err?.message ?? err) }),
+          ),
+        );
+      }
       ctx.waitUntil(
         runCampusDrop(env).catch((err: any) =>
           raiseAlert(env, {

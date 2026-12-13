@@ -16,7 +16,7 @@ import { notifyCheckedIn, notifyEventAnnouncement, notifyEventCancelled, notifyE
 import type { FcmConfig } from '../fcm';
 import { eventTime, isCalendarDate, registrationTimingError, validateEventDates } from '../utils/eventTime';
 import { acceptsRegistrationReminders } from '../registration-reminders';
-import { announceNewEvent, announceSelect, isScheduled, parsePublishAt, publishEvent, publishedWhere } from '../event-publish';
+import { announceNewEvent, announceSelect, isScheduled, parsePublishAt, publishEvent, publishedWhere, wakeScheduledPublishing } from '../event-publish';
 import { createEmailSender } from '../lib/email';
 import { unsubscribeUrl } from '../lib/unsubscribe';
 import { eventRegistrationEmail } from '../emails/eventRegistration';
@@ -334,6 +334,7 @@ router.post('/event', authMiddleware, clubHeadAuthMiddleware, async (c) => {
       select: { id: true },
     });
     // A scheduled event announces itself when the cron publishes it.
+    if (schedule.value) await wakeScheduledPublishing(c.env.ALERTS_KV);
     if (!schedule.value) {
       c.executionCtx.waitUntil(announceNewEvent(prisma, getFcmCfg(c), {
         id: response.id, EventName: parsedData.data.eventName, clubName, clubId,
@@ -517,10 +518,29 @@ const managesEventClub = async (prisma: any, eventId: string, userId: string) =>
   return { user, event, manager, allowed: manager || Boolean(event.coHosts?.length) };
 };
 
-router.use('/event/:id/chat', authMiddleware, async (c, next) => {
-  const prisma = c.get('prisma');
-  const eventId = c.req.param('id')!;
-  const userId = c.get('userId');
+// The Lobby polls every few seconds, and the access check below costs four
+// queries. A granted check is remembered per isolate for a short while, so
+// repeat polls only read messages. Denials are never remembered (a new
+// registrant gets in at once); closing the Lobby or changing co-hosts takes
+// effect within LOBBY_ACCESS_TTL_MS.
+type LobbyAccess = { founder?: string; core: (string | undefined)[]; hosts: Set<string>; createdById: string | null };
+const LOBBY_ACCESS_TTL_MS = 30_000;
+const LOBBY_ACCESS_MAX = 2000;
+const lobbyAccess = new Map<string, { access: LobbyAccess; expires: number }>();
+
+export function forgetLobbyAccess(eventId?: string) {
+  if (!eventId) return lobbyAccess.clear();
+  for (const key of lobbyAccess.keys()) if (key.startsWith(eventId + ':')) lobbyAccess.delete(key);
+}
+
+const normalizeEmail = (email?: string | null) => email?.trim().toLowerCase();
+
+async function loadLobbyAccess(prisma: any, eventId: string, userId: string): Promise<LobbyAccess | 'closed' | 'denied'> {
+  const key = eventId + ':' + userId;
+  const cached = lobbyAccess.get(key);
+  if (cached && cached.expires > Date.now()) return cached.access;
+  lobbyAccess.delete(key);
+
   const event = await prisma.event.findUnique({
     where: { id: eventId },
     select: {
@@ -530,22 +550,33 @@ router.use('/event/:id/chat', authMiddleware, async (c, next) => {
       coHosts: { select: { userId: true } },
     },
   });
-  if (!event?.chatEnabled) return c.json({ msg: 'The organiser has closed the Lobby.' }, 403);
-  const hosts = new Set(event.coHosts.map(host => host.userId));
-  const normalize = (email?: string | null) => email?.trim().toLowerCase();
-  const founder = normalize(event.club.founderEmail);
-  const core = [event.club.coremember1, event.club.coremember2, event.club.coremember3].map(normalize);
+  if (!event?.chatEnabled) return 'closed';
+  const access: LobbyAccess = {
+    founder: normalizeEmail(event.club.founderEmail),
+    core: [event.club.coremember1, event.club.coremember2, event.club.coremember3].map(normalizeEmail),
+    hosts: new Set(event.coHosts.map((host: { userId: string }) => host.userId)),
+    createdById: event.createdById,
+  };
+  if (!event.attendees.length && !access.hosts.has(userId) && event.createdById !== userId &&
+      !await isEventClubCoreMember(prisma, event.clubId, userId)) {
+    return 'denied';
+  }
+  if (lobbyAccess.size >= LOBBY_ACCESS_MAX) lobbyAccess.delete(lobbyAccess.keys().next().value!);
+  lobbyAccess.set(key, { access, expires: Date.now() + LOBBY_ACCESS_TTL_MS });
+  return access;
+}
+
+router.use('/event/:id/chat', authMiddleware, async (c, next) => {
+  const access = await loadLobbyAccess(c.get('prisma'), c.req.param('id')!, c.get('userId'));
+  if (access === 'closed') return c.json({ msg: 'The organiser has closed the Lobby.' }, 403);
+  if (access === 'denied') return c.json({ msg: 'Register for the event to join its Lobby.' }, 403);
   c.set('chatRoleFor', author => {
-    const email = normalize(author.email);
-    if (email && email === founder) return 'Club founder';
-    if (author.id === event.createdById || hosts.has(author.id)) return 'Organiser';
-    if (email && core.includes(email)) return 'Core team';
+    const email = normalizeEmail(author.email);
+    if (email && email === access.founder) return 'Club founder';
+    if (author.id === access.createdById || access.hosts.has(author.id)) return 'Organiser';
+    if (email && access.core.includes(email)) return 'Core team';
     return 'Attendee';
   });
-  if (!event.attendees.length && !hosts.has(userId) && event.createdById !== userId &&
-      !await isEventClubCoreMember(prisma, event.clubId, userId)) {
-    return c.json({ msg: 'Register for the event to join its Lobby.' }, 403);
-  }
   c.header('Cache-Control', 'private, no-store');
   await next();
 });
@@ -559,9 +590,21 @@ function publicChatMessage(message: Prisma.EventChatMessageGetPayload<{ select: 
   return { ...message, author: { id, name, role: roleFor(message.author) } };
 }
 
+const messageCursor = z.coerce.number().int().positive().max(2147483647).optional();
+
 router.get('/event/:id/chat', async (c) => {
-  const cursor = z.coerce.number().int().positive().max(2147483647).optional().safeParse(c.req.query('before'));
-  if (!cursor.success) return c.json({ msg: 'Invalid message cursor.' }, 400);
+  const cursor = messageCursor.safeParse(c.req.query('before'));
+  const after = messageCursor.safeParse(c.req.query('after'));
+  if (!cursor.success || !after.success) return c.json({ msg: 'Invalid message cursor.' }, 400);
+  if (after.data !== undefined) {
+    // Polling for new messages: only what arrived after the newest one the
+    // client has, oldest first. A client that gets 40 back polls again.
+    const rows = await c.get('prisma').eventChatMessage.findMany({
+      where: { eventId: c.req.param('id'), id: { gt: after.data } },
+      select: chatMessageSelect, orderBy: { id: 'asc' }, take: 40,
+    });
+    return c.json({ messages: rows.map(row => publicChatMessage(row, c.get('chatRoleFor'))), before: null });
+  }
   const rows = await c.get('prisma').eventChatMessage.findMany({
     where: { eventId: c.req.param('id'), id: { lt: cursor.data } },
     select: chatMessageSelect, orderBy: { id: 'desc' }, take: 41,
@@ -636,6 +679,7 @@ router.put('/event/:id/publish-at', authMiddleware, async (c) => {
     data: { publishAt: schedule.value },
   });
   if (moved.count === 0) return c.json({ msg: 'This event is already live' }, 409);
+  await wakeScheduledPublishing(c.env.ALERTS_KV);
   return c.json({ publishAt: schedule.value }, 200);
 });
 
@@ -668,6 +712,7 @@ router.delete('/event/:id/cohosts/:userId', authMiddleware, async (c) => {
   if (!event) return c.json({ msg: 'Event not found' }, 404);
   if (!manager) return c.json({ msg: 'Only club organizers can remove co-hosts' }, 403);
   await prisma.eventCoHost.deleteMany({ where: { eventId, userId: c.req.param('userId') } });
+  forgetLobbyAccess(eventId);
   return c.json({ msg: 'Co-host removed' });
 });
 
@@ -1566,7 +1611,8 @@ router.put('/event/:eventId', authMiddleware, specificClubHeadAuthMiddleware, as
       return { updated, promotions };
     }) : { updated: await prisma.event.update({ where: { id: eventId }, data: updateData, select: eventSelectBase }), promotions: [] };
     deliverPromotions(c, eventId, promotions);
-    const same = (left: unknown, right: unknown) => String(left ?? '') === String(right ?? '');
+    if ('chatEnabled' in updateData) forgetLobbyAccess(eventId);
+    const same =(left: unknown, right: unknown) => String(left ?? '') === String(right ?? '');
     const previousWhatsApp = previous.whatsappLink?.trim() || '';
     const updatedWhatsApp = updated.whatsappLink?.trim() || '';
     const whatsappChange = previousWhatsApp === updatedWhatsApp ? undefined
