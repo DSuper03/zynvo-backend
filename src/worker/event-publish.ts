@@ -76,30 +76,56 @@ export async function publishEvent(prisma: any, fcm: FcmConfig, eventId: string)
   return true;
 }
 
+// The every-minute check skips the database until the next scheduled go-live
+// time, which it keeps in KV. Anything that sets publishAt calls
+// wakeScheduledPublishing() so the next run looks again. The wait is capped,
+// so a lost wake-up (KV is eventually consistent) delays a publish by at most
+// PUBLISH_IDLE_MAX_MS.
+export const NEXT_PUBLISH_KEY = 'event-publish:next-at';
+const PUBLISH_IDLE_MAX_MS = 30 * 60_000;
+
+export async function wakeScheduledPublishing(kv: KVNamespace | null | undefined): Promise<void> {
+  await kv?.delete(NEXT_PUBLISH_KEY).catch(() => undefined);
+}
+
 /** Runs every minute: publishes scheduled events whose time has come. */
 export async function publishScheduledEvents(env: CFEnv, now = new Date()): Promise<void> {
+  const kv = env.ALERTS_KV ?? null;
+  const waitUntil = Number(await kv?.get(NEXT_PUBLISH_KEY).catch(() => null));
+  if (waitUntil > now.getTime()) return;
   const prisma = createPrismaClient(env.HYPERDRIVE.connectionString);
   try {
-    const due = await prisma.event.findMany({
-      where: { publishAt: { not: null, lte: now } },
-      select: { id: true },
-      orderBy: { publishAt: 'asc' },
-      take: 25,
-    });
-    if (due.length === 0) return;
-    const fcm: FcmConfig = {
+    await publishDueEvents(prisma, kv, {
       projectId: env.FIREBASE_PROJECT_ID,
       clientEmail: env.FIREBASE_CLIENT_EMAIL,
       privateKey: env.FIREBASE_PRIVATE_KEY,
-    };
-    for (const { id } of due) {
-      try {
-        if (await publishEvent(prisma, fcm, id)) logger.info('Scheduled event published', { eventId: id });
-      } catch (error: any) {
-        logger.error('Scheduled event publish failed', { eventId: id, error: String(error?.message ?? error) });
-      }
-    }
+    }, now);
   } finally {
     await prisma.$disconnect().catch(() => {});
+  }
+}
+
+export async function publishDueEvents(prisma: any, kv: KVNamespace | null, fcm: FcmConfig, now = new Date()): Promise<void> {
+  // One query finds both the due events and the next one coming up.
+  const scheduled: { id: string; publishAt: Date }[] = await prisma.event.findMany({
+    where: { publishAt: { not: null } },
+    select: { id: true, publishAt: true },
+    orderBy: { publishAt: 'asc' },
+    take: 26,
+  });
+  const due = scheduled.filter((event) => new Date(event.publishAt) <= now).slice(0, 25);
+  if (due.length === 0) {
+    const next = scheduled[0] ? new Date(scheduled[0].publishAt).getTime() : Infinity;
+    const until = Math.min(next, now.getTime() + PUBLISH_IDLE_MAX_MS);
+    await kv?.put(NEXT_PUBLISH_KEY, String(until), { expirationTtl: Math.ceil(PUBLISH_IDLE_MAX_MS / 1000) + 60 })
+      .catch(() => undefined);
+    return;
+  }
+  for (const { id } of due) {
+    try {
+      if (await publishEvent(prisma, fcm, id)) logger.info('Scheduled event published', { eventId: id });
+    } catch (error: any) {
+      logger.error('Scheduled event publish failed', { eventId: id, error: String(error?.message ?? error) });
+    }
   }
 }
