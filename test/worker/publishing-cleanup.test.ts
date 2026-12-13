@@ -20,7 +20,7 @@ describe('scheduled publishing cleanup', () => {
     expect(db.disconnect).toHaveBeenCalledOnce();
   });
   it('disconnects after processing due events', async () => {
-    db.findMany.mockResolvedValue([{ id: 'due-event' }]);
+    db.findMany.mockResolvedValue([{ id: 'due-event', publishAt: new Date(0) }]);
     await publishScheduledEvents(env);
     expect(db.updateMany).toHaveBeenCalled();
     expect(db.disconnect).toHaveBeenCalledOnce();
