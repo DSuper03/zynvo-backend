@@ -1,3 +1,4 @@
+import { invalidateDirectory } from './event-directory';
 import { createPrismaClient } from './db';
 import type { CFEnv } from './types';
 import type { FcmConfig } from './fcm';
@@ -121,6 +122,7 @@ export async function publishDueEvents(prisma: any, kv: KVNamespace | null, fcm:
       .catch(() => undefined);
     return;
   }
+  await invalidateDirectory(kv);
   for (const { id } of due) {
     try {
       if (await publishEvent(prisma, fcm, id)) logger.info('Scheduled event published', { eventId: id });
