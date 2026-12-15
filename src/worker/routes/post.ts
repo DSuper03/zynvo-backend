@@ -147,10 +147,28 @@ router.get('/all', async (c) => {
       const hidden = blocks.map((b: any) => (b.blockerId === viewerId ? b.blockedId : b.blockerId));
       if (hidden.length > 0) where = { authorId: { notIn: hidden } };
     }
+    const view = c.req.query('view');
+    const author = { select: { profileAvatar: true, name: true } };
+    // Homepage cards only need totals. Keep the same viewer filtering and page offsets.
+    if (view === 'preview') {
+      const take = Math.min(limit, Math.max(1, parseInt(c.req.query('limit') ?? '') || limit));
+      const posts = await prisma.createPost.findMany({
+        where, skip, take, orderBy: { createdAt: 'desc' },
+        select: {
+          id: true, title: true, description: true, image: true, clubName: true,
+          collegeName: true, createdAt: true, author,
+          _count: { select: { upvotes: true, comments: { where: { isDeleted: false } } } },
+        },
+      });
+      return c.json({ msg: 'fetched', posts }, 200);
+    }
     const [posts, totalData] = await Promise.all([
       prisma.createPost.findMany({
         where, skip, take: limit, orderBy: { createdAt: 'desc' },
-        select: { ...postSelectBase, author: { select: { profileAvatar: true, name: true } }, upvotes: true, downvotes: true },
+        select: {
+          ...postSelectBase, author, upvotes: true, downvotes: true,
+          ...(view === 'discover' ? { _count: { select: { comments: { where: { isDeleted: false } } } } } : {}),
+        },
       }),
       prisma.createPost.count({ where }),
     ]);
