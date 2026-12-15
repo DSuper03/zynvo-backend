@@ -1,3 +1,4 @@
+import { invalidateDirectory } from '../event-directory';
 import type { MiddlewareHandler } from 'hono';
 import type { HonoEnv } from '../types';
 
@@ -15,7 +16,19 @@ export const invalidateReadCache: MiddlewareHandler<HonoEnv> = async (c, next) =
     await next();
   } finally {
     // Also discard reads that completed while a write was in progress.
-    if (write) { generation++; entries.clear(); }
+    if (write) {
+      generation++;
+      entries.clear();
+      // Only metadata changes affect public listings, never chat or ticket writes.
+      const path = c.req.path;
+      const metadataWrite =
+        /^\/api\/v1\/events\/event(?:\/[^/]+(?:\/(?:publish|publish-at|cancel|registration-state))?)?\/?$/.test(path) ||
+        /^\/api\/v1\/clubs\/[^/]+\/(?:name|delete)\/?$/.test(path) ||
+        /^\/api\/v2\/admin\/deleteEvent\//.test(path);
+      if (c.res.ok && metadataWrite) {
+        await invalidateDirectory(c.env.ALERTS_KV);
+      }
+    }
   }
 };
 

@@ -40,13 +40,9 @@ export function acceptsRegistrationReminders(event: ReminderEvent, now = Date.no
 export async function sendRegistrationOpenReminders(env: CFEnv, now = Date.now()): Promise<void> {
   const prisma = createPrismaClient(env.HYPERDRIVE.connectionString);
   try {
-    const waiting = await prisma.eventRegistrationReminder.groupBy({
-      by: ['eventId'],
-      where: { notifiedAt: null },
-    });
-    if (waiting.length === 0) return;
+    // Filter through the relation in SQL, without a separate list of waiting IDs.
     const events: ReminderEvent[] = await prisma.event.findMany({
-      where: { id: { in: waiting.map((row) => row.eventId) } },
+      where: { registrationReminders: { some: { notifiedAt: null } } },
       select: {
         id: true, EventName: true, endDate: true, applicationStatus: true,
         applicationStartDate: true, applicationEndDate: true,

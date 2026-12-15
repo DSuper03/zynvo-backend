@@ -1,3 +1,4 @@
+import { directoryPage } from '../event-directory';
 import type { Prisma } from '@prisma/client';
 import { Hono } from 'hono';
 import type { Context } from 'hono';
@@ -138,6 +139,10 @@ router.get('/all', async (c) => {
   const prisma = c.get('prisma');
   try {
     const visible = publishedWhere();
+    if (c.req.query('view') === 'directory') {
+      if (!Number.isSafeInteger(page) || page > 100) return c.json({ msg: 'Invalid page' }, 400);
+      return c.json(await directoryPage(prisma, c.env.ALERTS_KV, visible, page));
+    }
     const userId = await optionalUserId(c);
     const user = userId ? await prisma.user.findUnique({ where: { id: userId }, select: { collegeName: true } }) : null;
     if (user && !isPlaceholderCollege(user.collegeName)) {
