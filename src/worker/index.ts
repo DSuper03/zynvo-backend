@@ -154,7 +154,7 @@ function countedJob(name: string, env: CFEnv, job: () => Promise<unknown>): Prom
     try {
       return await job();
     } finally {
-      emitQueryCounts(counts, { route: `cron:${name}` });
+      emitQueryCounts(counts, { route: `cron:${name}` }, 1, env.QUERY_USAGE);
     }
   });
 }

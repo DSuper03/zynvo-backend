@@ -30,6 +30,10 @@ required = ["FIREBASE_PROJECT_ID", "FIREBASE_CLIENT_EMAIL", "FIREBASE_PRIVATE_KE
 # For local `wrangler dev`, set
 # CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE instead of a config
 # (Hyperdrive IDs are not used locally).
+[[analytics_engine_datasets]]
+binding = "QUERY_USAGE"
+dataset = "zynvo_route_sql"
+
 [[hyperdrive]]
 binding = "HYPERDRIVE"
 id = "d3bf98caff8d4a0d947d08e8a070e320"
@@ -128,6 +132,10 @@ name = "zynvo-backend-worker"
 
 [env.production.ai]
 binding = "AI"
+
+[[env.production.analytics_engine_datasets]]
+binding = "QUERY_USAGE"
+dataset = "zynvo_route_sql"
 
 [[env.production.hyperdrive]]
 binding = "HYPERDRIVE"

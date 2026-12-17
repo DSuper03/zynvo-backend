@@ -130,6 +130,16 @@ router.get('/me', authMiddleware, async (c) => {
   const prisma = c.get('prisma') as any;
   const userId = c.get('userId');
   try {
+    if (c.req.query('view') === 'banner') {
+      c.header('Cache-Control', 'private, no-store');
+      const drop = await latestSentDrop(prisma);
+      const now = new Date();
+      if (!drop || !isLive(drop, now)) return c.json({ drop: null, myAnswer: null });
+      const answer = await prisma.campusDropAnswer.findUnique({
+        where: { dropId_userId: { dropId: drop.id, userId } }, select: { option: true },
+      });
+      return c.json({ drop: publicDrop(drop, now), myAnswer: answer?.option ?? null });
+    }
     const [drop, optOut] = await Promise.all([
       latestSentDrop(prisma),
       prisma.campusDropOptOut.findUnique({ where: { userId }, select: { userId: true } }),

@@ -181,6 +181,23 @@ router.get('/all', async (c) => {
 
 // ── GET /get/:id ──────────────────────────────────────────────
 
+// Batch replacement for /get/:id on profile timelines: same rows, plus visible comment counts.
+router.get('/profile-cards', async (c) => {
+  const ids = (c.req.query('ids') ?? '').split(',');
+  if (ids.length > 20 || ids.some(id => !/^[a-zA-Z0-9_-]{1,120}$/.test(id))) {
+    return c.json({ msg: 'Expected 1 to 20 post IDs' }, 400);
+  }
+  const posts = await c.get('prisma').createPost.findMany({
+    where: { id: { in: ids } },
+    select: {
+      id: true, title: true, description: true, image: true, authorId: true,
+      collegeName: true, clubName: true, createdAt: true,
+      _count: { select: { comments: { where: { isDeleted: false } } } },
+    },
+  });
+  return c.json({ posts });
+});
+
 router.get('/get/:id', async (c) => {
   const requestId = generateRequestId();
   const postId = c.req.param('id');

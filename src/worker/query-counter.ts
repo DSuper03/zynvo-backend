@@ -25,10 +25,19 @@ export function sqlQueryObserver(): ((event: { query: string }) => void) | undef
 }
 
 /** One structured record. Telemetry failures must never fail application work. */
-export function emitQueryCounts(counts: QueryCounts | undefined, context: { route: string; method?: string; status?: number }, rate = 1): void {
+export function emitQueryCounts(counts: QueryCounts | undefined, context: { route: string; method?: string; status?: number }, rate = 1, usage?: AnalyticsEngineDataset, variant = 'default'): void {
   if (!counts?.total) return;
   const highVolume = counts.total >= 20;
   if (!highVolume && Math.random() >= rate) return;
+  // Store only route templates and weighted totals. Never store URLs, SQL or parameters.
+  const weight = highVolume ? 1 : 1 / rate;
+  try {
+    usage?.writeDataPoint({
+      indexes: [context.route.slice(0, 90)],
+      blobs: [context.route, context.method ?? 'CRON', variant],
+      doubles: [counts.total * weight, weight],
+    });
+  } catch { /* Keep the log even if Analytics Engine is unavailable. */ }
   try {
     console.log({ event: 'db.queries', unit: 'sql_statements_observed', ...context,
       total: counts.total, statements: Object.fromEntries(counts.byStatement),

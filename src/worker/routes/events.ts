@@ -143,6 +143,17 @@ router.get('/all', async (c) => {
       if (!Number.isSafeInteger(page) || page > 100) return c.json({ msg: 'Invalid page' }, 400);
       return c.json(await directoryPage(prisma, c.env.ALERTS_KV, visible, page));
     }
+    // Mobile lists use the same ordering and pagination but never render attendee names or questions.
+    const cards = c.req.query('view') === 'cards';
+    const cardSelect = {
+      id: true, EventName: true, description: true, tagline: true, EventMode: true,
+      EventType: true, Venue: true, TeamSize: true, clubName: true, clubId: true,
+      prizes: true, startDate: true, endDate: true, applicationStatus: true,
+      applicationStartDate: true, applicationEndDate: true, university: true,
+      collegeStudentsOnly: true, participationFee: true, posterUrl: true, createdAt: true,
+      isPaid: true, Fees: true, maxParticipants: true, acceptanceBased: true,
+      coreTeamOnly: true, tags: true, publishAt: true,
+    } satisfies Prisma.eventSelect;
     const userId = await optionalUserId(c);
     const user = userId ? await prisma.user.findUnique({ where: { id: userId }, select: { collegeName: true } }) : null;
     if (user && !isPlaceholderCollege(user.collegeName)) {
@@ -162,8 +173,8 @@ router.get('/all', async (c) => {
         const ownTake = Math.max(0, Math.min(limit, ownCount - skip));
         const otherSkip = Math.max(0, skip - ownCount);
         const [own, other] = await Promise.all([
-          ownTake ? prisma.event.findMany({ where: ownCollege, take: ownTake, skip, orderBy: { createdAt: 'desc' }, select: { ...eventSelectBase, attendees: { where: { approvalStatus: 'approved' }, select: { user: { select: { name: true } } } } } }) : Promise.resolve([]),
-          ownTake < limit ? prisma.event.findMany({ where: otherColleges, take: limit - ownTake, skip: otherSkip, orderBy: { createdAt: 'desc' }, select: { ...eventSelectBase, attendees: { select: { user: { select: { name: true } } } } } }) : Promise.resolve([]),
+          ownTake ? prisma.event.findMany({ where: ownCollege, take: ownTake, skip, orderBy: { createdAt: 'desc' }, select: cards ? cardSelect : { ...eventSelectBase, attendees: { where: { approvalStatus: 'approved' }, select: { user: { select: { name: true } } } } } }) : Promise.resolve([]),
+          ownTake < limit ? prisma.event.findMany({ where: otherColleges, take: limit - ownTake, skip: otherSkip, orderBy: { createdAt: 'desc' }, select: cards ? cardSelect : { ...eventSelectBase, attendees: { select: { user: { select: { name: true } } } } } }) : Promise.resolve([]),
         ]);
         const response = [...own, ...other];
         return c.json({ msg: response.length ? 'found' : 'No events found', response, totalPages: Math.ceil(totalData / limit) }, 200);
@@ -172,7 +183,7 @@ router.get('/all', async (c) => {
     const [response, totalData] = await Promise.all([
       prisma.event.findMany({
         where: visible, take: limit, skip, orderBy: { createdAt: 'desc' as const },
-        select: { ...eventSelectBase, attendees: { select: { user: { select: { name: true } } } } },
+        select: cards ? cardSelect : { ...eventSelectBase, attendees: { select: { user: { select: { name: true } } } } },
       }),
       prisma.event.count({ where: visible }),
     ]);

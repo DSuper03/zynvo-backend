@@ -134,6 +134,11 @@ router.get('/', authMiddleware, async (c) => {
   const skip = (page - 1) * limit;
   const prisma = c.get('prisma') as any;
   try {
+    if (c.req.query('view') === 'badge') {
+      c.header('Cache-Control', 'private, no-store');
+      const unreadCount = await prisma.notification.count({ where: { userId, read: false } });
+      return c.json({ unreadCount });
+    }
     const [notifications, counts] = await Promise.all([
       prisma.notification.findMany({ where: { userId }, orderBy: { createdAt: 'desc' }, skip, take: limit }),
       // One aggregate returns both counts instead of two separate SQL queries.
