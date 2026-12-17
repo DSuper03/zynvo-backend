@@ -37,6 +37,21 @@ router.get('/getUser', authMiddleware, async (c) => {
   const userId = c.get('userId');
   const prisma = c.get('prisma');
   try {
+    if (c.req.query('view') === 'clubs') {
+      c.header('Cache-Control', 'private, no-store');
+      const user = await prisma.user.findUnique({
+        where: { id: userId },
+        select: {
+          id: true, name: true, profileAvatar: true, collegeName: true, clubName: true, year: true, clubId: true,
+          clubMemberships: { select: {
+            clubId: true, joinedAt: true,
+            club: { select: { id: true, name: true, collegeName: true, profilePicUrl: true } },
+          } },
+        },
+      });
+      if (!user) return jsonError(c, requestId, 'User not found', 404);
+      return c.json({ user });
+    }
     if (c.req.query('view') === 'registrations') {
       const eventId = c.req.query('eventId')?.trim();
       c.header('Cache-Control', 'private, no-store');

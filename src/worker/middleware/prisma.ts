@@ -33,9 +33,16 @@ export const prismaMiddleware: MiddlewareHandler<HonoEnv> = async (c, next) => {
   });
   c.set('prisma', lazy as any);
   const counts = queryMetricsEnabled(c.env) ? newQueryCounts() : undefined;
-  const logQueries = () => emitQueryCounts(counts, {
-    route: c.req.routePath || 'unmatched', method: c.req.method, status: c.res?.status,
-  }, querySampleRate(c.env));
+  const logQueries = () => {
+    if (!counts?.total) return;
+    const view = c.req.query('view');
+    // Keep variant cardinality bounded and never log arbitrary query values.
+    const variant = view && ['directory', 'cards', 'banner', 'badge', 'clubs', 'registrations', 'preview', 'discover'].includes(view)
+      ? view : 'default';
+    emitQueryCounts(counts, {
+      route: c.req.routePath || 'unmatched', method: c.req.method, status: c.res?.status,
+    }, querySampleRate(c.env), c.env.QUERY_USAGE, variant);
+  };
   try {
     await runWithQueryCount(counts, next);
   } finally {
