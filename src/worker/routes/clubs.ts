@@ -8,6 +8,8 @@ import { rateLimiter } from '../middleware/ratelimit';
 import { founderClub } from '../utils/clubAuth';
 import { sameCollege } from '../utils/college';
 import { addCoreMembersByEmail, parseEmails, settleLegacyClubInvites } from '../coreInvites';
+import { queueClubEmail } from '../clubEmail';
+import { coreInviteRevokedEmail } from '../emails/coreTeam';
 import { notifyClubDeleted } from '../utils/event-notifications';
 import type { FcmConfig } from '../fcm';
 
@@ -264,7 +266,7 @@ router.post('/:clubId/core-members/by-email', authMiddleware, rateLimiter(10), a
   }
 });
 
-// ── GET /:clubId/core-invites — head check; settles old invites ─
+// ── GET /:clubId/core-invites — list pending invitations ───────
 
 router.get('/:clubId/core-invites', authMiddleware, async (c) => {
   const requestId = generateRequestId();
@@ -273,10 +275,15 @@ router.get('/:clubId/core-invites', authMiddleware, async (c) => {
   try {
     const club = await founderClub(prisma, c.get('userId'), clubId);
     if (!club) return jsonError(c, requestId, 'Only the club head can view core invites', 403);
-    // Invites were replaced by direct adding: settle any left over (people
-    // with an account join the core team, the rest are revoked).
-    const added = await settleLegacyClubInvites(prisma, c.env, clubId);
-    return c.json({ invites: [], added }, 200);
+    // Settle verified users who had an invite before they created an account,
+    // then return the remaining invitations without revoking them.
+    const added = await settleLegacyClubInvites(prisma, c.env, clubId, c);
+    const invites = await prisma.clubCoreInvite.findMany({
+      where: { clubId, status: 'PENDING', expiresAt: { gt: new Date() } },
+      select: { id: true, email: true, expiresAt: true, createdAt: true },
+      orderBy: { createdAt: 'desc' },
+    });
+    return c.json({ invites, added }, 200);
   } catch (err: any) {
     return jsonError(c, requestId, 'Internal server error', 500, err);
   }
@@ -346,8 +353,8 @@ router.delete('/:clubId/core-invites/:inviteId', authMiddleware, async (c) => {
   const inviteId = c.req.param('inviteId');
   const prisma = c.get('prisma') as any;
   try {
-    const club = await founderClub(prisma, c.get('userId'), clubId);
-    if (!club) return jsonError(c, requestId, 'Only the club head can revoke core invites', 403);
+    const authorizedClub = await founderClub(prisma, c.get('userId'), clubId);
+    if (!authorizedClub) return jsonError(c, requestId, 'Only the club head can revoke core invites', 403);
     // Scoped to this club and still pending: an invite id from another club
     // or an already-accepted invite can't be revoked here.
     const res = await prisma.clubCoreInvite.updateMany({
@@ -355,6 +362,16 @@ router.delete('/:clubId/core-invites/:inviteId', authMiddleware, async (c) => {
       data: { status: 'REVOKED' },
     });
     if (res.count === 0) return jsonError(c, requestId, 'Pending invite not found', 404);
+    const [clubInfo, invite] = await Promise.all([
+      prisma.clubs.findUnique({ where: { id: clubId }, select: { name: true } }),
+      prisma.clubCoreInvite.findUnique({ where: { id: inviteId }, select: { email: true } }),
+    ]);
+    if (clubInfo && invite?.email) {
+      queueClubEmail(c, invite.email, invite.email, coreInviteRevokedEmail({
+        clubName: clubInfo.name,
+        url: `${(c.env.FE_URL || 'https://www.zynvosocial.com').replace(/\/$/, '')}/clubs/${clubId}`,
+      }));
+    }
     return c.json({ msg: 'Invite revoked' }, 200);
   } catch (err: any) {
     return jsonError(c, requestId, 'Internal server error', 500, err);

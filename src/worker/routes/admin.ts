@@ -6,6 +6,13 @@ import { founderClub, ensureMembership } from '../utils/clubAuth';
 import { findUsersByEmails } from '../coreInvites';
 import { notifyClubAnnouncement, notifyCoreRemoved, notifyEventCancelled } from '../utils/event-notifications';
 import type { FcmConfig } from '../fcm';
+import { queueClubEmail } from '../clubEmail';
+import {
+  clubMemberRemovedEmail,
+  coreTeamAddedEmail,
+  coreTeamRemovedEmail,
+  ownershipTransferredEmail,
+} from '../emails/coreTeam';
 
 const router = new Hono<HonoEnv>();
 
@@ -47,6 +54,8 @@ router.delete('/clubs/:clubId/members', authMiddleware, async (c) => {
 
     const founder = await prisma.clubs.findUnique({ where: { id: clubId, founderEmail: userEmail.email } });
     if (!founder) return jsonError(c, requestId, "You're not the club president", 403);
+    const removedMember = await prisma.user.findUnique({ where: { id: member }, select: { id: true, email: true, name: true } });
+    if (!removedMember) return jsonError(c, requestId, 'member not found', 404);
 
     await prisma.userClubMembership.delete({
       where: { userId_clubId: { userId: member, clubId } },
@@ -56,6 +65,10 @@ router.delete('/clubs/:clubId/members', authMiddleware, async (c) => {
       data: { clubId: null, clubName: null },
       select: { id: true },
     });
+    queueClubEmail(c, removedMember.email, removedMember.name || removedMember.email, clubMemberRemovedEmail({
+      clubName: founder.name,
+      url: `${(c.env.FE_URL || 'https://www.zynvosocial.com').replace(/\/$/, '')}/clubs/${clubId}`,
+    }));
 
     return c.json({ msg: 'member removed' }, 200);
   } catch (err: any) {
@@ -256,11 +269,21 @@ router.post('/removeMember/:clubId', authMiddleware, async (c) => {
     if (!(await founderClub(prisma, c.get('userId'), clubId))) {
       return c.json({ msg: 'Youre not the club president' }, 403);
     }
+    const [club, removedMember] = await Promise.all([
+      prisma.clubs.findUnique({ where: { id: clubId }, select: { id: true, name: true } }),
+      prisma.user.findUnique({ where: { id: member }, select: { id: true, email: true, name: true } }),
+    ]);
+    if (!club) return jsonError(c, requestId, 'Club not found', 404);
+    if (!removedMember) return jsonError(c, requestId, 'member not found', 404);
     await prisma.$transaction([
       prisma.userClubMembership.deleteMany({ where: { userId: member, clubId } }),
       // Clear the legacy single-club pointer too, if it points at this club
       prisma.user.updateMany({ where: { id: member, clubId }, data: { clubId: null, clubName: null } }),
     ]);
+    queueClubEmail(c, removedMember.email, removedMember.name || removedMember.email, clubMemberRemovedEmail({
+      clubName: club.name,
+      url: `${(c.env.FE_URL || 'https://www.zynvosocial.com').replace(/\/$/, '')}/clubs/${clubId}`,
+    }));
     return c.json({ msg: 'members remove' }, 200);
   } catch (err: any) {
     return jsonError(c, requestId, 'internal server error', 500, err);
@@ -278,15 +301,33 @@ router.put('/transferOwnership/:clubId', authMiddleware, async (c) => {
   if (!email) return c.json({ msg: 'New owner email is required' }, 400);
   const prisma = c.get('prisma');
   try {
-    if (!(await founderClub(prisma, c.get('userId'), clubId))) {
-      return c.json({ msg: 'Youre not the club president' }, 403);
-    }
-    const newOwner = await prisma.user.findUnique({ where: { email }, select: { id: true } });
+    const club = await founderClub(prisma, c.get('userId'), clubId);
+    if (!club) return c.json({ msg: 'Youre not the club president' }, 403);
+    const [newOwner, previousOwner] = await Promise.all([
+      prisma.user.findUnique({ where: { email }, select: { id: true, email: true, name: true } }),
+      prisma.user.findUnique({ where: { email: club.founderEmail }, select: { id: true, email: true, name: true } }),
+    ]);
     if (!newOwner) return c.json({ msg: 'The user is not present on Zynvo Social' }, 404);
+    if (newOwner.id === previousOwner?.id) return c.json({ msg: 'This user is already the club head' }, 200);
     await prisma.$transaction([
       prisma.clubs.update({ where: { id: clubId }, data: { founderEmail: email } }),
       ensureMembership(prisma, newOwner.id, clubId),
     ]);
+    const url = `${(c.env.FE_URL || 'https://www.zynvosocial.com').replace(/\/$/, '')}/clubs/${clubId}`;
+    queueClubEmail(c, newOwner.email, newOwner.name || newOwner.email, ownershipTransferredEmail({
+      clubName: club.name,
+      counterpartName: previousOwner?.name || previousOwner?.email || 'The previous club head',
+      url,
+      role: 'new_owner',
+    }));
+    if (previousOwner?.email) {
+      queueClubEmail(c, previousOwner.email, previousOwner.name || previousOwner.email, ownershipTransferredEmail({
+        clubName: club.name,
+        counterpartName: newOwner.name || newOwner.email,
+        url,
+        role: 'previous_owner',
+      }));
+    }
     return c.json({ msg: 'Founder updated, your sacrifices will go down in history.' }, 201);
   } catch (err: any) {
     // founderEmail is unique: the new owner already founds another club
@@ -316,9 +357,27 @@ router.post('/addCoreMembers/:clubId', authMiddleware, async (c) => {
       return c.json({ msg: 'Some members are not on Zynvo Social', missingMembers }, 400);
     }
 
+    const currentCore = new Set([club.coremember1, club.coremember2, club.coremember3]
+      .map(cleanSlotEmail)
+      .filter((email): email is string => !!email));
+    const finalCore = [0, 1, 2].map((index) => slots[index] || [club.coremember1, club.coremember2, club.coremember3][index])
+      .map(cleanSlotEmail)
+      .filter((email): email is string => !!email);
+    const pendingInvites = await prisma.clubCoreInvite.findMany({
+      where: { clubId, status: 'PENDING', expiresAt: { gt: new Date() } },
+      select: { email: true },
+    });
+    const pendingCount = pendingInvites.filter((invite: { email: string }) =>
+      !new Set(finalCore.map((email) => email.toLowerCase())).has(invite.email.toLowerCase()),
+    ).length;
+    if (new Set(finalCore).size + pendingCount > 3) {
+      return c.json({ msg: 'Pending core-team invitations reserve the remaining slots. Revoke an invite or wait for it to expire.' }, 409);
+    }
+
     // Store each user's own email (exact casing) so every core check matches.
     const value = (picked: string | null, current: string | null) =>
       picked ? byLower.get(picked)!.email : current;
+    const previousCore = currentCore;
     await prisma.$transaction([
       prisma.clubs.update({
         where: { id: clubId },
@@ -329,7 +388,21 @@ router.post('/addCoreMembers/:clubId', authMiddleware, async (c) => {
         },
       }),
       ...users.map((u) => ensureMembership(prisma, u.id, clubId)),
+      prisma.clubCoreInvite.updateMany({
+        where: { clubId, status: 'PENDING', email: { in: finalCore } },
+        data: { status: 'ACCEPTED' },
+      }),
     ]);
+    const clubUrl = `${(c.env.FE_URL || 'https://www.zynvosocial.com').replace(/\/$/, '')}/clubs/${clubId}`;
+    const inviter = await prisma.user.findUnique({ where: { id: c.get('userId') }, select: { name: true } });
+    for (const user of users) {
+      if (previousCore.has(user.email.toLowerCase())) continue;
+      queueClubEmail(c, user.email, user.email, coreTeamAddedEmail({
+        clubName: club.name,
+        inviterName: inviter?.name || 'The club head',
+        url: clubUrl,
+      }));
+    }
     return c.json({ msg: 'Core members added successfully', added: users.map((u) => u.email) }, 200);
   } catch (err: any) {
     return jsonError(c, requestId, 'Internal server error', 500, err);
@@ -377,6 +450,10 @@ router.post('/removeCoremembers/:clubId', authMiddleware, async (c) => {
       clubName: club.name,
       userIds: removed.map((user) => user.id),
     }));
+    const clubUrl = `${(c.env.FE_URL || 'https://www.zynvosocial.com').replace(/\/$/, '')}/clubs/${clubId}`;
+    for (const user of removed) {
+      queueClubEmail(c, user.email, user.email, coreTeamRemovedEmail({ clubName: club.name, url: clubUrl }));
+    }
     return c.json({ msg: 'Core members removed successfully', removed: toRemove }, 200);
   } catch (err: any) {
     return jsonError(c, requestId, 'Internal server error', 500, err);
