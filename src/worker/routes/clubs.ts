@@ -5,7 +5,7 @@ import { authMiddleware } from '../middleware/auth';
 import { generateRequestId, jsonError } from '../utils/response';
 import { logger } from '../logger';
 import { rateLimiter } from '../middleware/ratelimit';
-import { founderClub } from '../utils/clubAuth';
+import { founderClub, ownedClub, DEFAULT_HEAD_TITLE, MAX_CLUB_HEADS } from '../utils/clubAuth';
 import { sameCollege } from '../utils/college';
 import { addCoreMembersByEmail, parseEmails, settleLegacyClubInvites } from '../coreInvites';
 import { queueClubEmail } from '../clubEmail';
@@ -194,10 +194,20 @@ router.get('/:id', async (c) => {
         },
         members: { select: memberDetailSelect },
         memberships: { select: { user: { select: memberDetailSelect } } },
+        heads: { select: { id: true, userId: true, title: true, createdAt: true, user: { select: { name: true, email: true, profileAvatar: true } } }, orderBy: { createdAt: 'asc' } },
+        parentClub: { select: { id: true, name: true, profilePicUrl: true } },
+        subClubs: { select: { id: true, name: true, profilePicUrl: true, type: true }, orderBy: { name: 'asc' } },
       },
     });
     if (!club) return jsonError(c, requestId, 'Club not found', 404);
-    return c.json({ msg: 'Club details retrieved successfully', club: withAllMembers(club), requestId }, 200);
+    // Heads are listed without emails; founder first.
+    const founder = club.founderEmail?.trim().toLowerCase();
+    const heads = (club.heads ?? [])
+      .map((h: any) => ({ id: h.id, userId: h.userId, title: h.title, name: h.user?.name ?? null,
+        profileAvatar: h.user?.profileAvatar ?? null, isFounder: h.user?.email?.toLowerCase() === founder, createdAt: h.createdAt }))
+      .sort((a: any, b: any) => Number(b.isFounder) - Number(a.isFounder) || +new Date(a.createdAt) - +new Date(b.createdAt))
+      .map(({ createdAt: _createdAt, ...h }: any) => h);
+    return c.json({ msg: 'Club details retrieved successfully', club: { ...withAllMembers(club), heads, maxHeads: MAX_CLUB_HEADS }, requestId }, 200);
   } catch (err: any) {
     return jsonError(c, requestId, 'Error retrieving club details', 500, err);
   }
@@ -245,6 +255,8 @@ router.post('/club', authMiddleware, async (c) => {
         select: { id: true, name: true },
       });
       await tx.user.update({ where: { email: FounderEmail }, data: { clubId: newClub.id, clubName: newClub.name } });
+      // The founder is the club's first head; more heads can be added later.
+      await tx.clubHead.create({ data: { clubId: newClub.id, userId: founder.id, title: DEFAULT_HEAD_TITLE, addedById: userId } });
       return newClub;
     });
 
@@ -379,8 +391,9 @@ router.post('/:clubId/delete', authMiddleware, rateLimiter(5), async (c) => {
   let body: any;
   try { body = await c.req.json(); } catch { body = {}; }
   try {
-    const club = await founderClub(prisma, c.get('userId'), clubId);
-    if (!club) return jsonError(c, requestId, 'Only the club head can delete this club', 403);
+    // Deleting is owner-only: other heads can manage the club but not remove it.
+    const club = await ownedClub(prisma, c.get('userId'), clubId);
+    if (!club) return jsonError(c, requestId, 'Only the club founder can delete this club', 403);
 
     const typed = String(body?.confirmName ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
     const expected = String(club.name ?? '').replace(/\s+/g, ' ').trim().toLowerCase();

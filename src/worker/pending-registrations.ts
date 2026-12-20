@@ -1,3 +1,4 @@
+import { clubTeamSelect, managerEmails } from './utils/clubAuth';
 import { createPrismaClient } from './db';
 import type { CFEnv } from './types';
 import type { FcmConfig } from './fcm';
@@ -22,14 +23,10 @@ async function organizerIds(
   const club = event.clubId
     ? await prisma.clubs.findUnique({
         where: { id: event.clubId },
-        select: { founderEmail: true, coremember1: true, coremember2: true, coremember3: true },
+        select: clubTeamSelect,
       })
     : null;
-  const emails = club
-    ? [club.founderEmail, club.coremember1, club.coremember2, club.coremember3].filter(
-        (email: string | null): email is string => !!email && email.toLowerCase() !== 'none',
-      )
-    : [];
+  const emails = managerEmails(club);
   const managers = emails.length
     ? await prisma.user.findMany({
         where: { OR: emails.map((email) => ({ email: { equals: email, mode: 'insensitive' as const } })) },

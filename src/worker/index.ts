@@ -32,6 +32,7 @@ import authRouter from './routes/auth';
 import userRouter from './routes/user';
 import postRouter from './routes/post';
 import eventsRouter from './routes/events';
+import clubTeamRouter from './routes/clubTeam';
 import clubsRouter from './routes/clubs';
 import leaderboardRouter from './routes/leaderboard';
 import teamsRouter from './routes/teams';
@@ -95,6 +96,7 @@ app.route('/api/v2/user/auth', authRouter);
 // Resources
 app.route('/api/v1/post', postRouter);
 app.route('/api/v1/events', eventsRouter);
+app.route('/api/v1/clubs', clubTeamRouter);   // heads and parent/sub-club links
 app.route('/api/v1/clubs', clubsRouter);
 app.route('/api/v1/leaderboard', leaderboardRouter);
 app.route('/api/v1/teams', teamsRouter);

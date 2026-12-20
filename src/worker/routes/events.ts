@@ -6,6 +6,7 @@ import { z } from 'zod';
 import type { AppPrismaClient } from '../db';
 import type { HonoEnv } from '../types';
 import { authMiddleware, clubHeadAuthMiddleware, adminCoreAuthMiddleware, specificClubHeadAuthMiddleware, optionalUserId } from '../middleware/auth';
+import { clubTeamSelect, headEmails, isClubManager, managedByWhere, managerEmails } from '../utils/clubAuth';
 import { generateRequestId, jsonError } from '../utils/response';
 import { withRetry } from '../utils/retry';
 import { countTags, normalizeTag, parseTags } from '../eventTags';
@@ -51,16 +52,12 @@ async function notifyOrganisersOfRegistration(
       event.clubId
         ? prisma.clubs.findUnique({
             where: { id: event.clubId },
-            select: { founderEmail: true, coremember1: true, coremember2: true, coremember3: true },
+            select: clubTeamSelect,
           })
         : null,
       prisma.user.findUnique({ where: { id: input.attendeeId }, select: { name: true } }),
     ]);
-    const emails = club
-      ? [club.founderEmail, club.coremember1, club.coremember2, club.coremember3].filter(
-          (e: string | null): e is string => !!e && e !== 'none',
-        )
-      : [];
+    const emails = managerEmails(club);
     const managers = emails.length
       ? await prisma.user.findMany({
           where: { OR: emails.map((e) => ({ email: { equals: e, mode: 'insensitive' as const } })) },
@@ -375,14 +372,7 @@ router.get('/founder-event-count', authMiddleware, async (c) => {
     const user = await prisma.user.findUnique({ where: { id: c.get('userId') }, select: { email: true } });
     if (!user) return c.json({ count: 0 }, 200);
     const club = await prisma.clubs.findFirst({
-      where: {
-        OR: [
-          { founderEmail: { equals: user.email, mode: 'insensitive' } },
-          { coremember1: { equals: user.email, mode: 'insensitive' } },
-          { coremember2: { equals: user.email, mode: 'insensitive' } },
-          { coremember3: { equals: user.email, mode: 'insensitive' } },
-        ],
-      },
+      where: managedByWhere(c.get('userId'), user.email),
       select: { id: true },
     });
     const count = club ? await prisma.event.count({ where: { clubId: club.id } }) : 0;
@@ -522,11 +512,9 @@ const readJson = async (c: any): Promise<any> => {
 async function isEventClubCoreMember(prisma: any, clubId: string, userId: string): Promise<boolean> {
   const [user, club] = await Promise.all([
     prisma.user.findUnique({ where: { id: userId }, select: { email: true } }),
-    prisma.clubs.findUnique({ where: { id: clubId }, select: { founderEmail: true, coremember1: true, coremember2: true, coremember3: true } }),
+    prisma.clubs.findUnique({ where: { id: clubId }, select: clubTeamSelect }),
   ]);
-  const email = user?.email?.trim().toLowerCase();
-  return !!email && !!club && [club.founderEmail, club.coremember1, club.coremember2, club.coremember3]
-    .some((member: string | null) => member?.trim().toLowerCase() === email);
+  return isClubManager(club, userId, user?.email);
 }
 
 // Whether the user is the founder or a core member of the event's club.
@@ -541,11 +529,9 @@ const managesEventClub = async (prisma: any, eventId: string, userId: string) =>
   if (!user || !event) return { user, event, allowed: false, manager: false };
   const club = await prisma.clubs.findUnique({
     where: { id: event.clubId },
-    select: { founderEmail: true, coremember1: true, coremember2: true, coremember3: true },
+    select: clubTeamSelect,
   });
-  const email = user.email?.trim().toLowerCase();
-  const manager = Boolean(email && club && [club.founderEmail, club.coremember1, club.coremember2, club.coremember3]
-    .some((member: string | null) => member?.trim().toLowerCase() === email));
+  const manager = isClubManager(club, userId, user.email);
   return { user, event, manager, allowed: manager || Boolean(event.coHosts?.length) };
 };
 
@@ -554,7 +540,7 @@ const managesEventClub = async (prisma: any, eventId: string, userId: string) =>
 // repeat polls only read messages. Denials are never remembered (a new
 // registrant gets in at once); closing the Lobby or changing co-hosts takes
 // effect within LOBBY_ACCESS_TTL_MS.
-type LobbyAccess = { founder?: string; core: (string | undefined)[]; hosts: Set<string>; createdById: string | null };
+type LobbyAccess = { founder?: string; heads: string[]; core: (string | undefined)[]; hosts: Set<string>; createdById: string | null };
 const LOBBY_ACCESS_TTL_MS = 30_000;
 const LOBBY_ACCESS_MAX = 2000;
 const lobbyAccess = new Map<string, { access: LobbyAccess; expires: number }>();
@@ -575,7 +561,7 @@ async function loadLobbyAccess(prisma: any, eventId: string, userId: string): Pr
   const event = await prisma.event.findUnique({
     where: { id: eventId },
     select: {
-      club: { select: { founderEmail: true, coremember1: true, coremember2: true, coremember3: true } },
+      club: { select: clubTeamSelect },
       chatEnabled: true, clubId: true, createdById: true,
       attendees: { where: { userId, approvalStatus: { in: ['approved', 'pending', 'waitlisted'] } }, take: 1, select: { userId: true } },
       coHosts: { select: { userId: true } },
@@ -584,6 +570,7 @@ async function loadLobbyAccess(prisma: any, eventId: string, userId: string): Pr
   if (!event?.chatEnabled) return 'closed';
   const access: LobbyAccess = {
     founder: normalizeEmail(event.club.founderEmail),
+    heads: headEmails(event.club),
     core: [event.club.coremember1, event.club.coremember2, event.club.coremember3].map(normalizeEmail),
     hosts: new Set(event.coHosts.map((host: { userId: string }) => host.userId)),
     createdById: event.createdById,
@@ -604,6 +591,7 @@ router.use('/event/:id/chat', authMiddleware, async (c, next) => {
   c.set('chatRoleFor', author => {
     const email = normalizeEmail(author.email);
     if (email && email === access.founder) return 'Club founder';
+    if (email && access.heads.includes(email)) return 'Club head';
     if (author.id === access.createdById || access.hosts.has(author.id)) return 'Organiser';
     if (email && access.core.includes(email)) return 'Core team';
     return 'Attendee';
