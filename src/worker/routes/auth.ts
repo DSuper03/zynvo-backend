@@ -121,7 +121,7 @@ router.post('/password-login', rateLimiter(30), async (c) => {
     if (!bcrypt.compareSync(password, user.password)) return jsonError(c, requestId, 'Invalid email or password', 403);
 
     // Verified account proved its email → accept pending core-team invites.
-    await convertPendingCoreInvites(prisma, c.env, user);
+    await convertPendingCoreInvites(prisma, c.env, user, c);
 
     const token = await issueToken(
       { id: user.id, email: user.email, pfp: user.profileAvatar, name: user.name },
@@ -154,7 +154,7 @@ const loginHandler: Handler<HonoEnv> = async (c) => {
     if (!user) return jsonError(c, requestId, 'Invalid email or password', 404);
     if (!user.isVerified) return jsonError(c, requestId, 'please verify yourself', 403);
     if (!bcrypt.compareSync(password, user.password)) return jsonError(c, requestId, 'Invalid email or password', 403);
-    await convertPendingCoreInvites(prisma, c.env, user);
+    await convertPendingCoreInvites(prisma, c.env, user, c);
     const token = await issueToken({ id: user.id, email: user.email, pfp: user.profileAvatar, name: user.name }, c.env.JWT_SECRET);
     return c.json({ msg: 'login success', token }, 200);
   }
@@ -191,44 +191,58 @@ const loginHandler: Handler<HonoEnv> = async (c) => {
   const verifiedClerkId = session?.clerkId ?? clerkId;
 
   try {
-    let user = await prisma.user.findUnique({ where: { email } });
+    let user: Awaited<ReturnType<typeof prisma.user.findUnique>> = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        user = await prisma.user.findUnique({ where: { email } });
 
-    if (!user && !collegeName) {
-      return jsonError(c, requestId, 'No account found with this email. Please sign up first.', 404);
-    }
+        if (!user && !collegeName) {
+          return jsonError(c, requestId, 'No account found with this email. Please sign up first.', 404);
+        }
 
-    // Without a verified session (older app builds), only the Clerk account
-    // already linked to this user may sign in as them.
-    if (user && !session && user.clerkId !== clerkId) {
-      return jsonError(c, requestId, 'Please update the app and sign in again.', 401);
-    }
+        // Without a verified session (older app builds), only the Clerk account
+        // already linked to this user may sign in as them.
+        if (user && !session && user.clerkId !== clerkId) {
+          return jsonError(c, requestId, 'Please update the app and sign in again.', 401);
+        }
 
-    if (user) {
-      const updateData: Record<string, unknown> = {};
-      if (user.clerkId !== verifiedClerkId) updateData.clerkId = verifiedClerkId;
-      // A verified Clerk session proves this email; older rows stayed false.
-      if (session && !user.isVerified) updateData.isVerified = true;
-      if (collegeName && !isPlaceholderCollege(collegeName)) updateData.collegeName = cleanCollegeName(collegeName);
-      if (name && name !== user.name) updateData.name = name;
-      const pfp = avatarUrl || imgUrl;
-      if (pfp && pfp !== user.profileAvatar) updateData.profileAvatar = pfp;
-      if (Object.keys(updateData).length > 0) {
-        user = await prisma.user.update({ where: { email }, data: updateData });
+        if (user) {
+          const updateData: Record<string, unknown> = {};
+          if (user.clerkId !== verifiedClerkId) updateData.clerkId = verifiedClerkId;
+          // A verified Clerk session proves this email; older rows stayed false.
+          if (session && !user.isVerified) updateData.isVerified = true;
+          if (collegeName && !isPlaceholderCollege(collegeName)) updateData.collegeName = cleanCollegeName(collegeName);
+          if (name && name !== user.name) updateData.name = name;
+          const pfp = avatarUrl || imgUrl;
+          if (pfp && pfp !== user.profileAvatar) updateData.profileAvatar = pfp;
+          if (Object.keys(updateData).length > 0) {
+            user = await prisma.user.update({ where: { email }, data: updateData });
+          }
+        } else {
+          user = await prisma.user.create({
+            data: {
+              email, clerkId: verifiedClerkId, name: name || 'New User', collegeName,
+              profileAvatar: avatarUrl || imgUrl,
+              password: password ? bcrypt.hashSync(password, 10) : '',
+              isVerified: true, ValidFor: 86400000,
+            },
+          });
+        }
+
+        break;
+      } catch (err: any) {
+        if (err?.code !== 'P2002') throw err;
+        // A parallel login or Clerk webhook may have created the same user.
+        // Re-read once and run the same session/ownership checks before login.
+        if (attempt === 0) continue;
+        return jsonError(c, requestId, 'An account with these details already exists. Please sign in with your original account or contact support.', 409);
       }
-    } else {
-      user = await prisma.user.create({
-        data: {
-          email, clerkId: verifiedClerkId, name: name || 'New User', collegeName,
-          profileAvatar: avatarUrl || imgUrl,
-          password: password ? bcrypt.hashSync(password, 10) : '',
-          isVerified: true, ValidFor: 86400000,
-        },
-      });
     }
+    if (!user) return jsonError(c, requestId, 'Sign-in is temporarily unavailable. Please try again.', 503);
 
     // Only a verified Clerk session proves the email; legacy clients without
     // a clerkToken never convert invites.
-    if (session) await convertPendingCoreInvites(prisma, c.env, user);
+    if (session) await convertPendingCoreInvites(prisma, c.env, user, c);
 
     const token = await issueToken({ id: user.id, email: user.email, pfp: user.profileAvatar, name: user.name }, c.env.JWT_SECRET);
     return c.json({ msg: 'login success', token }, 200);
@@ -290,7 +304,7 @@ router.post('/syncWithClerk', rateLimiter(20), async (c) => {
 
   if (!bcrypt.compareSync(password, user.password)) return jsonError(c, requestId, 'Invalid email or password', 403);
 
-  await convertPendingCoreInvites(prisma, c.env, user);
+  await convertPendingCoreInvites(prisma, c.env, user, c);
 
   const token = await issueToken({ id: user.id, email: user.email, pfp: user.profileAvatar, name: user.name }, c.env.JWT_SECRET);
   return c.json({ msg: 'login success', token }, 200);
@@ -542,7 +556,7 @@ router.post('/verify', async (c) => {
   });
 
   // Email just verified → accept pending core-team invites for it.
-  await convertPendingCoreInvites(prisma, c.env, verified);
+  await convertPendingCoreInvites(prisma, c.env, verified, c);
 
   const token = await issueToken({ id: verified.id, isVerified: verified.isVerified }, c.env.JWT_SECRET);
   return c.json({ msg: 'Verified successfully', token }, 200);

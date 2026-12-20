@@ -1,4 +1,5 @@
 import type { Context, MiddlewareHandler } from 'hono';
+import { clubTeamSelect, headedByWhere, isClubManager, managedByWhere } from '../utils/clubAuth';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { verify } from 'hono/jwt';
 import type { HonoEnv } from '../types';
@@ -99,16 +100,9 @@ export const clubHeadAuthMiddleware: MiddlewareHandler<HonoEnv> = async (c, next
     });
     if (!user) return c.json({ message: 'User not found' }, toStatus(404));
 
-    // Founder or core member, matching Express ClubHeadAuthMiddleware
+    // Club head (founder or added head) or core member
     const club = await prisma.clubs.findFirst({
-      where: {
-        OR: [
-          { founderEmail: { equals: user.email, mode: 'insensitive' } },
-          { coremember1: { equals: user.email, mode: 'insensitive' } },
-          { coremember2: { equals: user.email, mode: 'insensitive' } },
-          { coremember3: { equals: user.email, mode: 'insensitive' } },
-        ],
-      },
+      where: managedByWhere(userId, user.email),
       select: { id: true, name: true, collegeName: true },
     });
     if (!club) {
@@ -156,15 +150,8 @@ export const specificClubHeadAuthMiddleware: MiddlewareHandler<HonoEnv> = async 
       c.req.param('eventId') || bodyEventId || c.req.query('eventId') || c.req.param('id');
     const clubIdParam = c.req.param('clubId');
 
-    const clubSelect = {
-      id: true, name: true, founderEmail: true,
-      coremember1: true, coremember2: true, coremember3: true,
-    } as const;
-    const isManager = (club: { founderEmail: string; coremember1: string | null; coremember2: string | null; coremember3: string | null }) =>
-      club.founderEmail === user.email ||
-      club.coremember1 === user.email ||
-      club.coremember2 === user.email ||
-      club.coremember3 === user.email;
+    const clubSelect = { id: true, name: true, ...clubTeamSelect } as const;
+    const isManager = (club: Parameters<typeof isClubManager>[0]) => isClubManager(club, userId, user.email);
 
     if (eventId) {
       const event = await prisma.event.findUnique({
@@ -196,7 +183,7 @@ export const specificClubHeadAuthMiddleware: MiddlewareHandler<HonoEnv> = async 
       c.set('clubId', club.id);
       c.set('clubName', club.name);
     } else {
-      const club = await prisma.clubs.findUnique({ where: { founderEmail: user.email }, select: { id: true, name: true } });
+      const club = await prisma.clubs.findFirst({ where: headedByWhere(userId, user.email), select: { id: true, name: true } });
       if (!club) {
         return c.json({ message: 'Access denied. Only club heads can perform this action.' }, toStatus(403));
       }
@@ -231,7 +218,7 @@ export const adminCoreAuthMiddleware: MiddlewareHandler<HonoEnv> = async (c, nex
     eventId
       ? prisma.event.findUnique({
         where: { id: eventId },
-        select: { club: { select: { founderEmail: true, coremember1: true, coremember2: true, coremember3: true } } },
+        select: { club: { select: clubTeamSelect } },
       })
       : Promise.resolve(null),
   ]);
@@ -249,11 +236,7 @@ export const adminCoreAuthMiddleware: MiddlewareHandler<HonoEnv> = async (c, nex
   const club = event.club;
   if (!club) return c.json({ message: 'Club not found' }, toStatus(404));
 
-  const userEmail = user.email.toLowerCase();
-  const isCore = [club.founderEmail, club.coremember1, club.coremember2, club.coremember3]
-    .some((e) => e && e.toLowerCase() === userEmail);
-
-  if (isCore) { await next(); return; }
+  if (isClubManager(club, userId, user.email)) { await next(); return; }
 
   return c.json({ message: 'Access denied' }, toStatus(403));
 };

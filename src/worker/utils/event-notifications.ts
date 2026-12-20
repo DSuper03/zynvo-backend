@@ -1,3 +1,4 @@
+import { clubTeamSelect, managerEmails } from './clubAuth';
 import type { FcmConfig } from '../fcm';
 import { logger } from '../logger';
 import { createNotification, sendToMany } from './notification';
@@ -51,10 +52,9 @@ function eventUpdateBody(name: string, change: EventChangeNotice): string {
 
 export async function notifyCoreTeamOfEvent(prisma: any, fcm: FcmConfig, event: { id: string; name: string; clubId: string; creatorId: string }) {
   try {
-    const club = await prisma.clubs.findUnique({ where: { id: event.clubId }, select: { founderEmail: true, coremember1: true, coremember2: true, coremember3: true } });
+    const club = await prisma.clubs.findUnique({ where: { id: event.clubId }, select: clubTeamSelect });
     if (!club) return;
-    const emails = [club.founderEmail, club.coremember1, club.coremember2, club.coremember3]
-      .filter((email): email is string => typeof email === 'string' && !!email.trim() && email.toLowerCase() !== 'none');
+    const emails = managerEmails(club);
     if (!emails.length) return;
     const users = await prisma.user.findMany({ where: { OR: emails.map((email) => ({ email: { equals: email.trim(), mode: 'insensitive' } })) }, select: { id: true } });
     const userIds = [...new Set<string>(users.map((user: { id: string }) => user.id))].filter((id) => id !== event.creatorId);

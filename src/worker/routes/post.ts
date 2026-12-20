@@ -147,10 +147,28 @@ router.get('/all', async (c) => {
       const hidden = blocks.map((b: any) => (b.blockerId === viewerId ? b.blockedId : b.blockerId));
       if (hidden.length > 0) where = { authorId: { notIn: hidden } };
     }
+    const view = c.req.query('view');
+    const author = { select: { profileAvatar: true, name: true } };
+    // Homepage cards only need totals. Keep the same viewer filtering and page offsets.
+    if (view === 'preview') {
+      const take = Math.min(limit, Math.max(1, parseInt(c.req.query('limit') ?? '') || limit));
+      const posts = await prisma.createPost.findMany({
+        where, skip, take, orderBy: { createdAt: 'desc' },
+        select: {
+          id: true, title: true, description: true, image: true, clubName: true,
+          collegeName: true, createdAt: true, author,
+          _count: { select: { upvotes: true, comments: { where: { isDeleted: false } } } },
+        },
+      });
+      return c.json({ msg: 'fetched', posts }, 200);
+    }
     const [posts, totalData] = await Promise.all([
       prisma.createPost.findMany({
         where, skip, take: limit, orderBy: { createdAt: 'desc' },
-        select: { ...postSelectBase, author: { select: { profileAvatar: true, name: true } }, upvotes: true, downvotes: true },
+        select: {
+          ...postSelectBase, author, upvotes: true, downvotes: true,
+          ...(view === 'discover' ? { _count: { select: { comments: { where: { isDeleted: false } } } } } : {}),
+        },
       }),
       prisma.createPost.count({ where }),
     ]);
@@ -162,6 +180,23 @@ router.get('/all', async (c) => {
 });
 
 // ── GET /get/:id ──────────────────────────────────────────────
+
+// Batch replacement for /get/:id on profile timelines: same rows, plus visible comment counts.
+router.get('/profile-cards', async (c) => {
+  const ids = (c.req.query('ids') ?? '').split(',');
+  if (ids.length > 20 || ids.some(id => !/^[a-zA-Z0-9_-]{1,120}$/.test(id))) {
+    return c.json({ msg: 'Expected 1 to 20 post IDs' }, 400);
+  }
+  const posts = await c.get('prisma').createPost.findMany({
+    where: { id: { in: ids } },
+    select: {
+      id: true, title: true, description: true, image: true, authorId: true,
+      collegeName: true, clubName: true, createdAt: true,
+      _count: { select: { comments: { where: { isDeleted: false } } } },
+    },
+  });
+  return c.json({ posts });
+});
 
 router.get('/get/:id', async (c) => {
   const requestId = generateRequestId();
@@ -197,61 +232,50 @@ router.delete('/delete/:id', authMiddleware, async (c) => {
 
 // ── POST /upvote/:id ──────────────────────────────────────────
 
-router.post('/upvote/:id', authMiddleware, async (c) => {
-  const postId = c.req.param('id');
-  const userId = c.get('userId');
-  const prisma = c.get('prisma');
-  try {
-    const existing = await prisma.postUpvote.findUnique({ where: { postId_userId: { postId, userId } } });
-    if (existing) {
-      const [, upvoteCount, downvoteCount] = await prisma.$transaction([
-        prisma.postUpvote.delete({ where: { postId_userId: { postId, userId } } }),
-        prisma.postUpvote.count({ where: { postId } }),
-        prisma.postDownvote.count({ where: { postId } }),
-      ]);
-      return c.json({ msg: 'upvote removed', upvoteCount, downvoteCount }, 200);
+for (const direction of ['upvote', 'downvote'] as const) {
+  router.post('/' + direction + '/:id', authMiddleware, async (c) => {
+    const postId = c.req.param('id');
+    const userId = c.get('userId');
+    if (!postId || !userId) return c.json({ msg: 'Missing post or user' }, 400);
+    const where = { postId, userId };
+    try {
+      const result = await c.get('prisma').$transaction(async tx => {
+        // Serialize both directions for this voter/post. Reads outside the transaction
+        // can be cached and can race another tap. The lock expires at transaction end.
+        const key = JSON.stringify(['vote', postId, userId]);
+        await tx.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(hashtextextended(${key}::text, 0))`;
+        const up = direction === 'upvote';
+        const removed = up
+          ? await tx.postUpvote.deleteMany({ where })
+          : await tx.postDownvote.deleteMany({ where });
+        if (!removed.count) {
+          if (up) {
+            await tx.postDownvote.deleteMany({ where });
+            await tx.postUpvote.create({ data: where });
+          } else {
+            await tx.postUpvote.deleteMany({ where });
+            await tx.postDownvote.create({ data: where });
+          }
+        }
+        const post = await tx.createPost.findUniqueOrThrow({
+          where: { id: postId },
+          select: { _count: { select: { upvotes: true, downvotes: true } } },
+        });
+        return {
+          msg: direction + (removed.count ? ' removed' : ' added'),
+          userVote: removed.count ? null : direction,
+          upvoteCount: post._count.upvotes,
+          downvoteCount: post._count.downvotes,
+        };
+      });
+      return c.json(result, 200);
+    } catch (err: any) {
+      if (err?.code === 'P2003' || err?.code === 'P2025') return c.json({ msg: 'Post or user no longer exists' }, 404);
+      if (err?.code === 'P2034' || err?.code === 'P2002') return c.json({ msg: 'Vote changed, refresh the post' }, 409);
+      return jsonError(c, generateRequestId(), 'internal server error', 500, err);
     }
-    const result = await prisma.$transaction(async (tx: any) => {
-      await tx.postDownvote.deleteMany({ where: { postId, userId } });
-      await tx.postUpvote.create({ data: { postId, userId } });
-      const upvoteCount = await tx.postUpvote.count({ where: { postId } });
-      const downvotesCount = await tx.postDownvote.count({ where: { postId } });
-      return { upvoteCount, downvotesCount };
-    });
-    return c.json({ msg: 'upvote added', upvoteCount: result.upvoteCount, downvoteCount: result.downvotesCount }, 200);
-  } catch (err: any) {
-    return c.json({ msg: 'internal server error' }, 500);
-  }
-});
-
-// ── POST /downvote/:id ────────────────────────────────────────
-
-router.post('/downvote/:id', authMiddleware, async (c) => {
-  const postId = c.req.param('id');
-  const userId = c.get('userId');
-  const prisma = c.get('prisma');
-  try {
-    const existing = await prisma.postDownvote.findUnique({ where: { postId_userId: { postId, userId } } });
-    if (existing) {
-      const [, upvoteCount, downvoteCount] = await prisma.$transaction([
-        prisma.postDownvote.delete({ where: { postId_userId: { postId, userId } } }),
-        prisma.postUpvote.count({ where: { postId } }),
-        prisma.postDownvote.count({ where: { postId } }),
-      ]);
-      return c.json({ msg: 'downvote removed', upvoteCount, downvoteCount }, 200);
-    }
-    const result = await prisma.$transaction(async (tx: any) => {
-      await tx.postUpvote.deleteMany({ where: { postId, userId } });
-      await tx.postDownvote.create({ data: { postId, userId } });
-      const upvoteCount = await tx.postUpvote.count({ where: { postId } });
-      const downvoteCount = await tx.postDownvote.count({ where: { postId } });
-      return { upvoteCount, downvoteCount };
-    });
-    return c.json({ msg: 'downvote added', upvoteCount: result.upvoteCount, downvoteCount: result.downvoteCount }, 200);
-  } catch {
-    return c.json({ msg: 'internal server error' }, 500);
-  }
-});
+  });
+}
 
 // ── GET /getUpvotes/:id / getDownvotes/:id ────────────────────
 

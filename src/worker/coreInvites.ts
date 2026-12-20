@@ -5,18 +5,20 @@
  * emails), so every existing core-member check — event management, participant
  * CSV export, isClubAdmin — keeps working unchanged.
  *
- * Adding is direct: anyone with a Zynvo account goes straight into a free
- * slot (and becomes a club member). There are no invites; an email without an
- * account is reported as `not_found`. Invites created before this change are
- * settled by settleLegacyClubInvites().
+ * Existing users are added directly. People without an account receive a
+ * pending invitation that converts after they verify the invited email.
  */
 import type { Context } from 'hono';
 import type { CFEnv, HonoEnv } from './types';
 import type { FcmConfig } from './fcm';
-import { sendMail } from './mail';
 import { createNotification } from './utils/notification';
 import { ensureMembership } from './utils/clubAuth';
-import { coreTeamAddedEmail } from './emails/coreTeam';
+import {
+  coreInviteAcceptedEmail,
+  coreTeamAddedEmail,
+  coreTeamInviteEmail,
+} from './emails/coreTeam';
+import { queueClubEmail, sendClubEmail } from './clubEmail';
 import { logger } from './logger';
 
 export const CORE_SLOTS = ['coremember1', 'coremember2', 'coremember3'] as const;
@@ -27,6 +29,8 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 export type ByEmailStatus =
   | 'added'
   | 'already_member'
+  | 'invited'
+  | 'already_invited'
   | 'not_found'
   | 'team_full'
   | 'invalid';
@@ -42,16 +46,6 @@ const fcmCfg = (env: CFEnv): FcmConfig => ({
 });
 
 const appOrigin = (env: CFEnv) => (env.FE_URL || 'https://www.zynvosocial.com').replace(/\/$/, '');
-
-/** Run work after the response (emails); falls back to fire-and-forget without an execution context. */
-export const deferTask = (c: Context<HonoEnv>, task: Promise<unknown>) => {
-  const safe = task.catch((err: any) => logger.error('deferred core-invite task failed', { error: err?.message }));
-  try {
-    c.executionCtx.waitUntil(safe);
-  } catch {
-    /* no ExecutionContext (tests / local) — the promise still runs */
-  }
-};
 
 // ── Input ─────────────────────────────────────────────────────
 
@@ -116,24 +110,28 @@ export async function findUsersByEmails(prisma: any, emails: string[]): Promise<
 }
 
 /**
- * Invites were removed in favour of direct adding. Settles this club's
- * leftover pending invites: people who now have an account are added to the
- * core team (as their invite promised); the rest are revoked so they can't
- * take a seat later. Runs when the head opens the core team section.
- * Returns how many were added.
+ * Converts eligible pending invites when the invited person has verified an
+ * account. Listing invites must never revoke them as a side effect.
  */
-export async function settleLegacyClubInvites(prisma: any, env: CFEnv, clubId: string): Promise<number> {
+export async function settleLegacyClubInvites(
+  prisma: any,
+  env: CFEnv,
+  clubId: string,
+  context?: Context<HonoEnv>,
+): Promise<number> {
   const pending: { email: string }[] = await prisma.clubCoreInvite.findMany({
-    where: { clubId, status: 'PENDING' },
+    where: { clubId, status: 'PENDING', expiresAt: { gt: new Date() } },
     select: { email: true },
   });
-  if (pending.length === 0) return 0;
   let added = 0;
   for (const user of await findUsersByEmails(prisma, pending.map((p) => p.email))) {
-    const joined = await convertPendingCoreInvites(prisma, env, user);
-    if (joined.includes(clubId)) added++;
+    const verified = await prisma.user.findUnique({
+      where: { id: user.id },
+      select: { id: true, email: true, isVerified: true, name: true },
+    });
+    if (!verified?.isVerified) continue;
+    if ((await convertPendingCoreInvites(prisma, env, verified, context)).includes(clubId)) added++;
   }
-  await prisma.clubCoreInvite.updateMany({ where: { clubId, status: 'PENDING' }, data: { status: 'REVOKED' } });
   return added;
 }
 
@@ -151,7 +149,19 @@ export async function addCoreMembersByEmail(
 
   const core = new Set(coreEmailsOf(club));
   const founder = lower(club.founderEmail);
-  let free = CORE_SLOTS.length - core.size;
+  const now = new Date();
+  // Expired pending rows still participate in the database's partial unique
+  // index, so retire them before a fresh invitation can be created.
+  await prisma.clubCoreInvite.updateMany({
+    where: { clubId: club.id, status: 'PENDING', expiresAt: { lte: now } },
+    data: { status: 'REVOKED' },
+  });
+  const pendingInvites: { email: string }[] = await prisma.clubCoreInvite.findMany({
+    where: { clubId: club.id, status: 'PENDING', expiresAt: { gt: now } },
+    select: { email: true },
+  });
+  const invited = new Set(pendingInvites.map((invite) => lower(invite.email)));
+  let free = Math.max(0, CORE_SLOTS.length - core.size - invited.size);
 
   const validEmails = entries.map((e) => e.email).filter((e): e is string => !!e);
   const users = await findUsersByEmails(prisma, validEmails);
@@ -163,10 +173,41 @@ export async function addCoreMembersByEmail(
     if (!email) { results.push({ email: entry.raw, status: 'invalid' }); continue; }
     if (email === founder || core.has(email)) { results.push({ email, status: 'already_member' }); continue; }
 
-    // Direct add only: there are no invites. Someone without a Zynvo account
-    // is reported back so the head can ask them to sign up first.
     const user = userByEmail.get(email);
-    if (!user) { results.push({ email, status: 'not_found' }); continue; }
+    if (!user) {
+      if (invited.has(email)) { results.push({ email, status: 'already_invited' }); continue; }
+      if (free <= 0) { results.push({ email, status: 'team_full' }); continue; }
+      const expiresAt = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
+      try {
+        await prisma.clubCoreInvite.create({
+          data: { clubId: club.id, email, invitedById: inviter.id, expiresAt },
+        });
+      } catch (error: any) {
+        if (error?.code === 'P2002') { results.push({ email, status: 'already_invited' }); continue; }
+        throw error;
+      }
+      invited.add(email);
+      free--;
+      results.push({ email, status: 'invited' });
+      const url = `${appOrigin(env)}/auth/signup?email=${encodeURIComponent(email)}&returnTo=${encodeURIComponent(`/clubs/${club.id}`)}`;
+      queueClubEmail(c, email, entry.raw, coreTeamInviteEmail({
+        clubName: club.name,
+        inviterName,
+        url,
+        expiresAt,
+      }));
+      continue;
+    }
+    if (invited.has(email)) {
+      // A founder may add someone who has since signed up. Clear the pending
+      // reservation; the direct addition below becomes the single grant.
+      await prisma.clubCoreInvite.updateMany({
+        where: { clubId: club.id, email, status: 'PENDING' },
+        data: { status: 'ACCEPTED' },
+      });
+      invited.delete(email);
+      free++;
+    }
     if (free <= 0) { results.push({ email, status: 'team_full' }); continue; }
 
     if (!(await fillCoreSlot(prisma, club.id, user.email))) {
@@ -188,8 +229,11 @@ export async function addCoreMembersByEmail(
       data: { clubId: club.id, route: `/clubs/${club.id}` },
       push: true,
     });
-    const mail = coreTeamAddedEmail({ clubName: club.name, inviterName, url });
-    deferTask(c, sendMail(env, { to: user.email, ...mail }));
+    queueClubEmail(c, user.email, user.email, coreTeamAddedEmail({
+      clubName: club.name,
+      inviterName,
+      url,
+    }));
   }
   return results;
 }
@@ -205,7 +249,8 @@ export async function addCoreMembersByEmail(
 export async function convertPendingCoreInvites(
   prisma: any,
   env: CFEnv,
-  user: { id: string; email: string },
+  user: { id: string; email: string; name?: string | null },
+  context?: Context<HonoEnv>,
 ): Promise<string[]> {
   const joined: string[] = [];
   try {
@@ -218,7 +263,7 @@ export async function convertPendingCoreInvites(
     for (const inv of invites) {
       // Claim first so a concurrent revoke or second login can't double-apply.
       const claimed = await prisma.clubCoreInvite.updateMany({
-        where: { id: inv.id, status: 'PENDING' },
+        where: { id: inv.id, status: 'PENDING', expiresAt: { gt: new Date() } },
         data: { status: 'ACCEPTED' },
       });
       if (claimed.count !== 1) continue;
@@ -255,6 +300,26 @@ export async function convertPendingCoreInvites(
         body: `${user.email} joined the ${club.name} core team.`,
         data: { clubId: club.id, route: `/clubs/${club.id}` },
       });
+      const addedEmail = coreTeamAddedEmail({
+        clubName: club.name,
+        inviterName: 'Your club head',
+        url: `${appOrigin(env)}/clubs/${club.id}`,
+      });
+      if (context) queueClubEmail(context, user.email, user.name || user.email, addedEmail);
+      else await sendClubEmail(env, user.email, user.name || user.email, addedEmail);
+      const inviter = await prisma.user.findUnique({
+        where: { id: inv.invitedById },
+        select: { email: true, name: true },
+      });
+      if (inviter?.email) {
+        const acceptedEmail = coreInviteAcceptedEmail({
+          clubName: club.name,
+          memberName: user.name || user.email,
+          url: `${appOrigin(env)}/clubs/${club.id}`,
+        });
+        if (context) queueClubEmail(context, inviter.email, inviter.name || inviter.email, acceptedEmail);
+        else await sendClubEmail(env, inviter.email, inviter.name || inviter.email, acceptedEmail);
+      }
     }
   } catch (err: any) {
     logger.error('convertPendingCoreInvites failed', { error: err?.message, userId: user.id });
