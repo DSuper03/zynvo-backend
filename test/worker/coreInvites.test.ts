@@ -15,6 +15,7 @@ const ENV = {
   FE_URL: 'https://app.test',
   NODE_ENV: 'test',
   SENDGRID_API_KEY: 'sg-test',
+  ZEPTOMAIL_TOKEN: 'zt-test', // club-access mail goes through ZeptoMail
 } as any;
 
 let db: FakePrisma;
@@ -83,6 +84,11 @@ beforeEach(() => {
         html: body.content.find((x: any) => x.type === 'text/html').value,
       });
       return new Response(null, { status: 202 });
+    }
+    if (String(url).includes('zoho')) {
+      const body = JSON.parse(init.body);
+      sentMail.push({ to: body.to[0].email_address.address, subject: body.subject, html: body.htmlbody });
+      return new Response(JSON.stringify({ data: [{ code: 'EM_104' }] }), { status: 200 });
     }
     throw new Error(`unexpected fetch ${url}`);
   }));

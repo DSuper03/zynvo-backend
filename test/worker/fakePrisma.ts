@@ -22,6 +22,12 @@ function matches(row: Row, where: Row | undefined): boolean {
     if (cond === null) { if (value != null) return false; continue; }
     if (cond instanceof Date) { if (!(value instanceof Date) || value.getTime() !== cond.getTime()) return false; continue; }
     if (typeof cond === 'object' && !Array.isArray(cond)) {
+      // relation list filters, e.g. { heads: { some: { userId } } }
+      if (Array.isArray(value) && ('some' in cond || 'none' in cond)) {
+        if ('some' in cond && !value.some((r: Row) => matches(r, cond.some))) return false;
+        if ('none' in cond && value.some((r: Row) => matches(r, cond.none))) return false;
+        continue;
+      }
       if (!isOperatorObject(cond)) {
         // compound unique key, e.g. { userId_clubId: { userId, clubId } }
         if (!matches(row, cond)) return false;
@@ -121,6 +127,16 @@ class Model {
   }
 }
 
+// Clubs expose heads (with user), parentClub and subClubs as resolved relations.
+class ClubsModel extends Model {
+  constructor(defaults: () => Row, private decorate: (row: Row) => Row) { super(defaults); }
+  private view() { return this.rows.map((r) => this.decorate(r)); }
+  async findUnique({ where }: Row) { return this.view().find((r) => matches(r, where)) ?? null; }
+  async findFirst({ where }: Row = {}) { return this.view().find((r) => matches(r, where)) ?? null; }
+  async findMany({ where }: Row = {}) { return this.view().filter((r) => matches(r, where)); }
+  async count({ where }: Row = {}) { return this.view().filter((r) => matches(r, where)).length; }
+}
+
 // event.club is a required relation: resolve it when a query selects it, like Prisma does.
 class EventModel extends Model {
   constructor(private clubs: () => Model) {
@@ -140,9 +156,24 @@ export function createFakePrisma() {
       () => ({ createdAt: new Date(), isVerified: false, clubId: null, profileAvatar: null, name: null, clerkId: null }),
       [(rows, c) => rows.some((r) => r.email === c.email)],
     ),
-    clubs: new Model(() => ({
-      coremember1: 'none', coremember2: 'none', coremember3: 'none', createdAt: new Date(),
+    clubs: new ClubsModel(() => ({
+      coremember1: 'none', coremember2: 'none', coremember3: 'none', createdAt: new Date(), parentClubId: null,
+    }), (row) => ({
+      ...row,
+      heads: db.clubHead.rows.filter((h) => h.clubId === row.id)
+        .map((h) => ({ ...h, user: db.user.rows.find((u) => u.id === h.userId) ?? null })),
+      parentClub: row.parentClubId ? db.clubs.rows.find((c) => c.id === row.parentClubId) ?? null : null,
+      subClubs: db.clubs.rows.filter((c) => c.parentClubId === row.id),
     })),
+    clubHead: new Model(
+      () => ({ title: 'Club Head', createdAt: new Date(), addedById: null }),
+      [(rows, c) => rows.some((r) => r.clubId === c.clubId && r.userId === c.userId)],
+    ),
+    clubLinkRequest: new Model(
+      () => ({ status: 'PENDING', createdAt: new Date(), decidedAt: null, decidedById: null }),
+      // partial unique index: one PENDING request per child club
+      [(rows, c) => c.status === 'PENDING' && rows.some((r) => r.status === 'PENDING' && r.childClubId === c.childClubId)],
+    ),
     clubCoreInvite: new Model(
       () => ({ status: 'PENDING', createdAt: new Date() }),
       // partial unique index: (clubId, email) WHERE status = 'PENDING'
@@ -158,6 +189,7 @@ export function createFakePrisma() {
     userEvents: new Model(() => ({ joinedAt: new Date() })),
     registrationAnswer: new Model(),
     speakers: new Model(),
+    createPost: new Model(),
     async $transaction(arg: any) {
       if (Array.isArray(arg)) return Promise.all(arg);
       return arg(db);

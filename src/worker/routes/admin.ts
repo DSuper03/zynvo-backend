@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import type { HonoEnv } from '../types';
 import { authMiddleware, specificClubHeadAuthMiddleware } from '../middleware/auth';
 import { generateRequestId, jsonError } from '../utils/response';
-import { founderClub, ensureMembership } from '../utils/clubAuth';
+import { founderClub, ownedClub, ensureMembership, DEFAULT_HEAD_TITLE } from '../utils/clubAuth';
 import { findUsersByEmails } from '../coreInvites';
 import { notifyClubAnnouncement, notifyCoreRemoved, notifyEventCancelled } from '../utils/event-notifications';
 import type { FcmConfig } from '../fcm';
@@ -49,11 +49,8 @@ router.delete('/clubs/:clubId/members', authMiddleware, async (c) => {
 
   const prisma = c.get('prisma') as any;
   try {
-    const userEmail = await prisma.user.findUnique({ where: { id }, select: { email: true } });
-    if (!userEmail) return jsonError(c, requestId, 'unauthorized id', 404);
-
-    const founder = await prisma.clubs.findUnique({ where: { id: clubId, founderEmail: userEmail.email } });
-    if (!founder) return jsonError(c, requestId, "You're not the club president", 403);
+    const founder = await founderClub(prisma, id, clubId);
+    if (!founder) return jsonError(c, requestId, "You're not a head of this club", 403);
     const removedMember = await prisma.user.findUnique({ where: { id: member }, select: { id: true, email: true, name: true } });
     if (!removedMember) return jsonError(c, requestId, 'member not found', 404);
 
@@ -301,18 +298,32 @@ router.put('/transferOwnership/:clubId', authMiddleware, async (c) => {
   if (!email) return c.json({ msg: 'New owner email is required' }, 400);
   const prisma = c.get('prisma');
   try {
-    const club = await founderClub(prisma, c.get('userId'), clubId);
-    if (!club) return c.json({ msg: 'Youre not the club president' }, 403);
+    // Only the owner (founder) can hand over ownership; other heads cannot.
+    const club = await ownedClub(prisma, c.get('userId'), clubId);
+    if (!club) return c.json({ msg: 'Only the club founder can transfer ownership' }, 403);
     const [newOwner, previousOwner] = await Promise.all([
       prisma.user.findUnique({ where: { email }, select: { id: true, email: true, name: true } }),
       prisma.user.findUnique({ where: { email: club.founderEmail }, select: { id: true, email: true, name: true } }),
     ]);
     if (!newOwner) return c.json({ msg: 'The user is not present on Zynvo Social' }, 404);
     if (newOwner.id === previousOwner?.id) return c.json({ msg: 'This user is already the club head' }, 200);
-    await prisma.$transaction([
-      prisma.clubs.update({ where: { id: clubId }, data: { founderEmail: email } }),
-      ensureMembership(prisma, newOwner.id, clubId),
-    ]);
+    await prisma.$transaction(async (tx: any) => {
+      await tx.clubs.update({ where: { id: clubId }, data: { founderEmail: newOwner.email } });
+      await ensureMembership(tx, newOwner.id, clubId);
+      // The founder's head seat moves to the new owner, keeping its title, so
+      // the club never exceeds three heads. The previous owner stops being a
+      // head; the remaining heads can add them back.
+      const seat = previousOwner
+        ? await tx.clubHead.findUnique({ where: { clubId_userId: { clubId, userId: previousOwner.id } } })
+        : null;
+      const existing = await tx.clubHead.findUnique({ where: { clubId_userId: { clubId, userId: newOwner.id } } });
+      if (seat) await tx.clubHead.delete({ where: { id: seat.id } });
+      if (!existing) {
+        await tx.clubHead.create({ data: {
+          clubId, userId: newOwner.id, title: seat?.title ?? DEFAULT_HEAD_TITLE, addedById: c.get('userId'),
+        } });
+      }
+    });
     const url = `${(c.env.FE_URL || 'https://www.zynvosocial.com').replace(/\/$/, '')}/clubs/${clubId}`;
     queueClubEmail(c, newOwner.email, newOwner.name || newOwner.email, ownershipTransferredEmail({
       clubName: club.name,
