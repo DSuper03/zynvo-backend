@@ -5,9 +5,11 @@ import { authMiddleware } from '../middleware/auth';
 import { generateRequestId, jsonError } from '../utils/response';
 import { logger } from '../logger';
 import { rateLimiter } from '../middleware/ratelimit';
-import { founderClub } from '../utils/clubAuth';
+import { founderClub, ownedClub, DEFAULT_HEAD_TITLE, MAX_CLUB_HEADS } from '../utils/clubAuth';
 import { sameCollege } from '../utils/college';
 import { addCoreMembersByEmail, parseEmails, settleLegacyClubInvites } from '../coreInvites';
+import { queueClubEmail } from '../clubEmail';
+import { coreInviteRevokedEmail } from '../emails/coreTeam';
 import { notifyClubDeleted } from '../utils/event-notifications';
 import type { FcmConfig } from '../fcm';
 
@@ -192,10 +194,20 @@ router.get('/:id', async (c) => {
         },
         members: { select: memberDetailSelect },
         memberships: { select: { user: { select: memberDetailSelect } } },
+        heads: { select: { id: true, userId: true, title: true, createdAt: true, user: { select: { name: true, email: true, profileAvatar: true } } }, orderBy: { createdAt: 'asc' } },
+        parentClub: { select: { id: true, name: true, profilePicUrl: true } },
+        subClubs: { select: { id: true, name: true, profilePicUrl: true, type: true }, orderBy: { name: 'asc' } },
       },
     });
     if (!club) return jsonError(c, requestId, 'Club not found', 404);
-    return c.json({ msg: 'Club details retrieved successfully', club: withAllMembers(club), requestId }, 200);
+    // Heads are listed without emails; founder first.
+    const founder = club.founderEmail?.trim().toLowerCase();
+    const heads = (club.heads ?? [])
+      .map((h: any) => ({ id: h.id, userId: h.userId, title: h.title, name: h.user?.name ?? null,
+        profileAvatar: h.user?.profileAvatar ?? null, isFounder: h.user?.email?.toLowerCase() === founder, createdAt: h.createdAt }))
+      .sort((a: any, b: any) => Number(b.isFounder) - Number(a.isFounder) || +new Date(a.createdAt) - +new Date(b.createdAt))
+      .map(({ createdAt: _createdAt, ...h }: any) => h);
+    return c.json({ msg: 'Club details retrieved successfully', club: { ...withAllMembers(club), heads, maxHeads: MAX_CLUB_HEADS }, requestId }, 200);
   } catch (err: any) {
     return jsonError(c, requestId, 'Error retrieving club details', 500, err);
   }
@@ -243,6 +255,8 @@ router.post('/club', authMiddleware, async (c) => {
         select: { id: true, name: true },
       });
       await tx.user.update({ where: { email: FounderEmail }, data: { clubId: newClub.id, clubName: newClub.name } });
+      // The founder is the club's first head; more heads can be added later.
+      await tx.clubHead.create({ data: { clubId: newClub.id, userId: founder.id, title: DEFAULT_HEAD_TITLE, addedById: userId } });
       return newClub;
     });
 
@@ -255,6 +269,56 @@ router.post('/club', authMiddleware, async (c) => {
 });
 
 // ═══════════════════════════════════════════════════════════════
+// Rename a club and update denormalized names used by members, events and posts.
+router.put('/:clubId/name', authMiddleware, rateLimiter(10), async (c) => {
+  const requestId = generateRequestId();
+  const clubId = c.req.param('clubId');
+  const prisma = c.get('prisma') as any;
+  let body: any;
+  try {
+    body = await c.req.json();
+  } catch {
+    return jsonError(c, requestId, 'Invalid JSON', 400);
+  }
+
+  const name = typeof body?.name === 'string' ? body.name.replace(/\s+/g, ' ').trim() : '';
+  if (name.length < 2 || name.length > 80) {
+    return jsonError(c, requestId, 'Club name must be between 2 and 80 characters', 400);
+  }
+
+  try {
+    const club = await founderClub(prisma, c.get('userId'), clubId);
+    if (!club) return jsonError(c, requestId, 'Only the club head can rename this club', 403);
+    if (name === club.name) return c.json({ msg: 'Club name is unchanged', name }, 200);
+
+    const duplicate = await prisma.clubs.findFirst({
+      where: {
+        id: { not: clubId },
+        collegeName: club.collegeName,
+        name: { equals: name, mode: 'insensitive' },
+      },
+      select: { id: true },
+    });
+    if (duplicate) {
+      return jsonError(c, requestId, 'A club with this name already exists at your college', 409);
+    }
+
+    await prisma.$transaction([
+      prisma.clubs.update({ where: { id: clubId }, data: { name } }),
+      prisma.user.updateMany({ where: { clubId }, data: { clubName: name } }),
+      prisma.event.updateMany({ where: { clubId }, data: { clubName: name } }),
+      prisma.createPost.updateMany({ where: { collegeId: club.collegeId }, data: { clubName: name } }),
+    ]);
+    return c.json({ msg: 'Club name updated', name, requestId }, 200);
+  } catch (err: any) {
+    if (err?.code === 'P2025') return jsonError(c, requestId, 'Club not found', 404);
+    if (err?.code === 'P2002') {
+      return jsonError(c, requestId, 'A club with this name already exists at your college', 409);
+    }
+    return jsonError(c, requestId, 'Could not update club name', 500, err);
+  }
+});
+
 // Core team: add by email + pending invites. Club head (founder) only,
 // enforced here on the server.
 // ═══════════════════════════════════════════════════════════════
@@ -287,7 +351,7 @@ router.post('/:clubId/core-members/by-email', authMiddleware, rateLimiter(10), a
   }
 });
 
-// ── GET /:clubId/core-invites — head check; settles old invites ─
+// ── GET /:clubId/core-invites — list pending invitations ───────
 
 router.get('/:clubId/core-invites', authMiddleware, async (c) => {
   const requestId = generateRequestId();
@@ -296,10 +360,15 @@ router.get('/:clubId/core-invites', authMiddleware, async (c) => {
   try {
     const club = await founderClub(prisma, c.get('userId'), clubId);
     if (!club) return jsonError(c, requestId, 'Only the club head can view core invites', 403);
-    // Invites were replaced by direct adding: settle any left over (people
-    // with an account join the core team, the rest are revoked).
-    const added = await settleLegacyClubInvites(prisma, c.env, clubId);
-    return c.json({ invites: [], added }, 200);
+    // Settle verified users who had an invite before they created an account,
+    // then return the remaining invitations without revoking them.
+    const added = await settleLegacyClubInvites(prisma, c.env, clubId, c);
+    const invites = await prisma.clubCoreInvite.findMany({
+      where: { clubId, status: 'PENDING', expiresAt: { gt: new Date() } },
+      select: { id: true, email: true, expiresAt: true, createdAt: true },
+      orderBy: { createdAt: 'desc' },
+    });
+    return c.json({ invites, added }, 200);
   } catch (err: any) {
     return jsonError(c, requestId, 'Internal server error', 500, err);
   }
@@ -322,8 +391,9 @@ router.post('/:clubId/delete', authMiddleware, rateLimiter(5), async (c) => {
   let body: any;
   try { body = await c.req.json(); } catch { body = {}; }
   try {
-    const club = await founderClub(prisma, c.get('userId'), clubId);
-    if (!club) return jsonError(c, requestId, 'Only the club head can delete this club', 403);
+    // Deleting is owner-only: other heads can manage the club but not remove it.
+    const club = await ownedClub(prisma, c.get('userId'), clubId);
+    if (!club) return jsonError(c, requestId, 'Only the club founder can delete this club', 403);
 
     const typed = String(body?.confirmName ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
     const expected = String(club.name ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -369,8 +439,8 @@ router.delete('/:clubId/core-invites/:inviteId', authMiddleware, async (c) => {
   const inviteId = c.req.param('inviteId');
   const prisma = c.get('prisma') as any;
   try {
-    const club = await founderClub(prisma, c.get('userId'), clubId);
-    if (!club) return jsonError(c, requestId, 'Only the club head can revoke core invites', 403);
+    const authorizedClub = await founderClub(prisma, c.get('userId'), clubId);
+    if (!authorizedClub) return jsonError(c, requestId, 'Only the club head can revoke core invites', 403);
     // Scoped to this club and still pending: an invite id from another club
     // or an already-accepted invite can't be revoked here.
     const res = await prisma.clubCoreInvite.updateMany({
@@ -378,6 +448,16 @@ router.delete('/:clubId/core-invites/:inviteId', authMiddleware, async (c) => {
       data: { status: 'REVOKED' },
     });
     if (res.count === 0) return jsonError(c, requestId, 'Pending invite not found', 404);
+    const [clubInfo, invite] = await Promise.all([
+      prisma.clubs.findUnique({ where: { id: clubId }, select: { name: true } }),
+      prisma.clubCoreInvite.findUnique({ where: { id: inviteId }, select: { email: true } }),
+    ]);
+    if (clubInfo && invite?.email) {
+      queueClubEmail(c, invite.email, invite.email, coreInviteRevokedEmail({
+        clubName: clubInfo.name,
+        url: `${(c.env.FE_URL || 'https://www.zynvosocial.com').replace(/\/$/, '')}/clubs/${clubId}`,
+      }));
+    }
     return c.json({ msg: 'Invite revoked' }, 200);
   } catch (err: any) {
     return jsonError(c, requestId, 'Internal server error', 500, err);

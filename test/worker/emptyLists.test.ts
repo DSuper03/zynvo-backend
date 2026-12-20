@@ -25,6 +25,7 @@ const get = async (path: string) => {
 
 describe('empty lists are 200, not 404', () => {
   it('getSpeakers: event with no speakers', async () => {
+    await db.event.create({ data: { id: 'evt-1', applicationStatus: 'open' } });
     const r = await get('/api/v1/events/getSpeakers?id=evt-1');
     expect(r.status).toBe(200);
     expect(r.body.speakers).toEqual([]);

@@ -11,7 +11,7 @@ describe('GET /schedule/:eventId failure', () => {
 
   it('returns 500 and logs the underlying error', async () => {
     const errorLog = vi.spyOn(logger, 'error').mockImplementation(() => {});
-    const prisma = { scheduleDay: { findMany: async () => { throw new Error('error code: 1102'); } } };
+    const prisma = { event: { findUnique: async () => ({ applicationStatus: 'open', publishAt: null }) }, scheduleDay: { findMany: async () => { throw new Error('error code: 1102'); } } };
     const app = new Hono<HonoEnv>();
     app.use('*', async (c, next) => { c.set('prisma', prisma as any); await next(); });
     app.route('/api/v1/events', eventsRouter);

@@ -2,6 +2,7 @@ import { Hono, type Context } from 'hono';
 import { z } from 'zod';
 import type { HonoEnv } from '../types';
 import { authMiddleware, optionalUserId } from '../middleware/auth';
+import { clubTeamSelect, isClubHead, isClubManager, managedByWhere } from '../utils/clubAuth';
 import { generateRequestId, jsonError } from '../utils/response';
 import { memo } from '../cache';
 import { readCache } from '../middleware/read-cache';
@@ -15,6 +16,21 @@ const router = new Hono<HonoEnv>();
 const updateAvatarSchema = z.object({ profileAvatar: z.string().url() });
 const updateCollegeSchema = z.object({ collegeName: z.string().trim().min(2) });
 
+// A single scalar lookup for identity/college UI. No passes, posts or memberships.
+router.get('/getProfileSummary', authMiddleware, async (c) => {
+  c.header('Cache-Control', 'no-store');
+  const user = await c.get('prisma').user.findUnique({
+    where: { id: c.get('userId') },
+    select: {
+      id: true, name: true, email: true, profileAvatar: true,
+      collegeName: true, clubId: true, clubName: true,
+      year: true, course: true, isVerified: true,
+    },
+  });
+  if (!user) return jsonError(c, generateRequestId(), 'User not found', 404);
+  return c.json({ user });
+});
+
 // ── GET /getUser ──────────────────────────────────────────────
 
 router.get('/getUser', authMiddleware, async (c) => {
@@ -22,6 +38,56 @@ router.get('/getUser', authMiddleware, async (c) => {
   const userId = c.get('userId');
   const prisma = c.get('prisma');
   try {
+    if (c.req.query('view') === 'clubs') {
+      c.header('Cache-Control', 'private, no-store');
+      const user = await prisma.user.findUnique({
+        where: { id: userId },
+        select: {
+          id: true, name: true, profileAvatar: true, collegeName: true, clubName: true, year: true, clubId: true,
+          clubMemberships: { select: {
+            clubId: true, joinedAt: true,
+            club: { select: { id: true, name: true, collegeName: true, profilePicUrl: true } },
+          } },
+        },
+      });
+      if (!user) return jsonError(c, requestId, 'User not found', 404);
+      return c.json({ user });
+    }
+    if (c.req.query('view') === 'registrations') {
+      const eventId = c.req.query('eventId')?.trim();
+      c.header('Cache-Control', 'private, no-store');
+      if (eventId === '') return jsonError(c, requestId, 'Event ID is required', 400);
+
+      // Read the event IDs directly from the user's registrations. Event pages
+      // do not need the related events, posts, or club memberships.
+      const user = await prisma.user.findUnique({
+        where: { id: userId },
+        select: {
+          id: true, name: true, email: true, collegeName: true, profileAvatar: true,
+          eventAttended: {
+            where: eventId ? { eventId } : undefined,
+            select: {
+              eventId: true,
+              uniquePassId: Boolean(eventId),
+              checkedInAt: Boolean(eventId),
+              approvalStatus: Boolean(eventId),
+              paymentStatus: Boolean(eventId),
+            },
+          },
+        },
+      });
+      if (!user) return jsonError(c, requestId, 'User not found', 404);
+      return c.json({
+        user: {
+          ...user,
+          eventAttended: user.eventAttended.map(({ eventId: id, ...registration }) => ({
+            ...registration,
+            event: { id },
+          })),
+        },
+      }, 200);
+    }
+
     const user = await prisma.user.findUnique({
       where: { id: userId },
       select: {
@@ -268,15 +334,9 @@ router.get('/isFounder', authMiddleware, async (c) => {
     }
     const club = await prisma.clubs.findUnique({
       where: { id: event.clubId },
-      select: { founderEmail: true, coremember1: true, coremember2: true, coremember3: true },
+      select: clubTeamSelect,
     });
-    const email = user.email?.toLowerCase();
-    const managers = club
-      ? [club.founderEmail, club.coremember1, club.coremember2, club.coremember3]
-          .filter((e): e is string => !!e)
-          .map((e) => e.toLowerCase())
-      : [];
-    if (email && managers.includes(email)) {
+    if (isClubManager(club, userId, user.email)) {
       return c.json({ msg: 'identified as founder' }, 200);
     }
     const isAttender = await prisma.userEvents.findUnique({
@@ -349,8 +409,8 @@ router.get('/isClubAdmin', authMiddleware, async (c) => {
     if (!user) return jsonError(c, requestId, 'Invalid user', 404);
     const email = user.email;
     const club = await prisma.clubs.findFirst({
-      where: { OR: [{ founderEmail: email }, { coremember1: email }, { coremember2: email }, { coremember3: email }] },
-      select: { id: true, name: true, founderEmail: true },
+      where: managedByWhere(c.get('userId'), email),
+      select: { id: true, name: true, ...clubTeamSelect },
     });
     // "Not a club leader" is a normal answer, not an error: 200 with founder:false
     // (clients treat a falsy founder as "no"; a 403 showed as a console error).
@@ -358,7 +418,9 @@ router.get('/isClubAdmin', authMiddleware, async (c) => {
     return c.json({
       msg: 'Fetched',
       founder: 'true',
-      role: club.founderEmail === email ? 'founder' : 'core',
+      // 'head' = added club head: every founder power except transferring ownership.
+      role: club.founderEmail?.toLowerCase() === email.toLowerCase() ? 'founder'
+        : isClubHead(club, c.get('userId'), email) ? 'head' : 'core',
       clubId: club.id,
       clubName: club.name,
     }, 200);
@@ -378,15 +440,11 @@ router.get('/isClubAdmin/:id', authMiddleware, async (c) => {
     if (!userDetails) return jsonError(c, requestId, 'Invalid user', 404);
     // Leadership is the founder/core slots (by email, any case). A membership row
     // is not required: founders of older clubs often have none.
-    const clubFounder = await prisma.clubs.findUnique({
-      where: { id: clubId },
-      select: { coremember1: true, coremember2: true, coremember3: true, founderEmail: true },
-    });
-    const email = userDetails.email.toLowerCase();
-    const isAdmin = !!clubFounder && [clubFounder.founderEmail, clubFounder.coremember1, clubFounder.coremember2, clubFounder.coremember3]
-      .some((e) => typeof e === 'string' && e.toLowerCase() === email);
-    if (!isAdmin) return c.json({ msg: 'you are not an admin', founder: false }, 200);
-    return c.json({ msg: 'Fetched', founder: 'true' }, 200);
+    const clubFounder = await prisma.clubs.findUnique({ where: { id: clubId }, select: clubTeamSelect });
+    if (!isClubManager(clubFounder, id, userDetails.email)) return c.json({ msg: 'you are not an admin', founder: false }, 200);
+    const head = isClubHead(clubFounder, id, userDetails.email);
+    const owner = clubFounder?.founderEmail?.trim().toLowerCase() === userDetails.email.toLowerCase();
+    return c.json({ msg: 'Fetched', founder: 'true', head, role: owner ? 'founder' : head ? 'head' : 'core', clubId }, 200);
   } catch (err: any) {
     return jsonError(c, requestId, 'some error occured in server', 500, err);
   }

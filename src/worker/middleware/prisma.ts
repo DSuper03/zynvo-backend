@@ -2,11 +2,15 @@
  * Middleware that gives this request its own Prisma client over Hyperdrive
  * and disconnects it once the request — including its waitUntil() background
  * work — is finished.
+ *
+ * It also counts the statements the request runs and logs them once, as
+ * `db.queries`, so the cost of each route is visible in Workers Logs.
  */
 import type { MiddlewareHandler } from 'hono';
 import type { HonoEnv } from '../types';
 import { createPrismaClient } from '../db';
 import { logger } from '../logger';
+import { newQueryCounts, runWithQueryCount, emitQueryCounts, queryMetricsEnabled, querySampleRate } from '../query-counter';
 
 const disconnect = (prisma: ReturnType<typeof createPrismaClient>) =>
   prisma.$disconnect().catch((err: any) => {
@@ -28,8 +32,19 @@ export const prismaMiddleware: MiddlewareHandler<HonoEnv> = async (c, next) => {
     },
   });
   c.set('prisma', lazy as any);
+  const counts = queryMetricsEnabled(c.env) ? newQueryCounts() : undefined;
+  const logQueries = () => {
+    if (!counts?.total) return;
+    const view = c.req.query('view');
+    // Keep variant cardinality bounded and never log arbitrary query values.
+    const variant = view && ['directory', 'cards', 'banner', 'badge', 'clubs', 'registrations', 'preview', 'discover'].includes(view)
+      ? view : 'default';
+    emitQueryCounts(counts, {
+      route: c.req.routePath || 'unmatched', method: c.req.method, status: c.res?.status,
+    }, querySampleRate(c.env), c.env.QUERY_USAGE, variant);
+  };
   try {
-    await next();
+    await runWithQueryCount(counts, next);
   } finally {
     let ctx: { waitUntil(p: Promise<unknown>): void } | undefined;
     try {
@@ -39,9 +54,16 @@ export const prismaMiddleware: MiddlewareHandler<HonoEnv> = async (c, next) => {
     }
     const pending = ((ctx as any)?.pendingWork as Promise<unknown>[] | undefined) ?? [];
     if (ctx && pending.length > 0) {
-      ctx.waitUntil(Promise.allSettled([...pending]).then(() => prisma ? disconnect(prisma) : undefined));
-    } else if (prisma) {
-      await disconnect(prisma);
+      // Background work keeps the same counter, so log after it settles.
+      ctx.waitUntil(
+        Promise.allSettled([...pending]).then(() => {
+          logQueries();
+          return prisma ? disconnect(prisma) : undefined;
+        }),
+      );
+    } else {
+      logQueries();
+      if (prisma) await disconnect(prisma);
     }
   }
 };

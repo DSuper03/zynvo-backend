@@ -45,6 +45,7 @@ model User {
   club          clubs?         @relation(fields: [clubId], references: [id], onDelete: Cascade)
   event         event[]       @relation("EventCreator")
   eventAttended userEvents[]
+  eventReferralLinks EventReferralLink[]
   registrationAnswers RegistrationAnswer[]
   eventQueue eventQueue[]
   
@@ -67,6 +68,9 @@ model User {
   blockedBy     UserBlock[]     @relation("UserBlockedBy")
   teamJoinRequests TeamJoinRequest[] @relation("TeamJoinRequester")
   coreInvitesSent  ClubCoreInvite[]  @relation("CoreInviteSender")
+  clubHeadRoles    ClubHead[]        @relation("ClubHeadUser")
+  clubHeadsAdded   ClubHead[]        @relation("ClubHeadAddedBy")
+  clubLinkRequests ClubLinkRequest[] @relation("ClubLinkRequester")
 
   campusDropAnswers CampusDropAnswer[]
   campusDropOptOut  CampusDropOptOut?
@@ -149,10 +153,68 @@ model clubs {
   announcements clubAnnouncement[]
   events        event[]
   coreInvites   ClubCoreInvite[]
+  /// Up to three club heads with titles chosen by the club. The founder is always one of them.
+  heads         ClubHead[]
+  /// Display-only grouping, e.g. Moksha under Eclectica. Gives the parent no rights over the sub-club.
+  parentClubId  String?
+  parentClub    clubs?                 @relation("SubClubs", fields: [parentClubId], references: [id], onDelete: SetNull)
+  subClubs      clubs[]                @relation("SubClubs")
+  linkRequestsSent     ClubLinkRequest[] @relation("LinkRequestChild")
+  linkRequestsReceived ClubLinkRequest[] @relation("LinkRequestParent")
 
   @@index([name])
   @@index([collegeName])
   @@index([name, collegeName])
+  @@index([parentClubId])
+}
+
+// ── Club heads ────────────────────────────────────────────────
+// At most three per club (enforced in the API). Titles are free text
+// ("Club Head", "Joint Head", "Tech Head"); permissions never depend on them.
+
+model ClubHead {
+  id        String   @id @default(uuid())
+  clubId    String
+  userId    String
+  title     String   @default("Club Head")
+  addedById String?
+  createdAt DateTime @default(now())
+
+  club    clubs @relation(fields: [clubId], references: [id], onDelete: Cascade)
+  user    User  @relation("ClubHeadUser", fields: [userId], references: [id], onDelete: Cascade)
+  addedBy User? @relation("ClubHeadAddedBy", fields: [addedById], references: [id], onDelete: SetNull)
+
+  @@unique([clubId, userId])
+  @@index([userId])
+}
+
+// ── Parent/sub-club link requests ─────────────────────────────
+// A sub-club asks to be listed under a parent; a head of the parent approves.
+
+enum ClubLinkStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  CANCELLED
+}
+
+model ClubLinkRequest {
+  id            String         @id @default(uuid())
+  childClubId   String
+  parentClubId  String
+  requestedById String
+  status        ClubLinkStatus @default(PENDING)
+  decidedById   String?
+  createdAt     DateTime       @default(now())
+  decidedAt     DateTime?
+
+  childClub   clubs @relation("LinkRequestChild", fields: [childClubId], references: [id], onDelete: Cascade)
+  parentClub  clubs @relation("LinkRequestParent", fields: [parentClubId], references: [id], onDelete: Cascade)
+  requestedBy User  @relation("ClubLinkRequester", fields: [requestedById], references: [id], onDelete: Cascade)
+
+  // One open request per sub-club; decided rows are history.
+  @@unique([childClubId], map: "ClubLinkRequest_childClubId_pending_key", where: raw("status = 'PENDING'"))
+  @@index([parentClubId, status])
 }
 
 model UserClubMembership {
@@ -251,6 +313,7 @@ model event {
   judges               judges[]
   speakers             speakers[]
   attendees            userEvents[]
+  referralCampaign     EventReferralCampaign?
   registrationReminders EventRegistrationReminder[]
   customQuestions      EventCustomQuestion[]
   registrationAnswers  RegistrationAnswer[]
@@ -327,10 +390,41 @@ model userEvents {
   checkedInById        String?
   event                event     @relation(fields: [eventId], references: [id], onDelete: Cascade)
   user                 User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  referral             EventReferralAttribution?
 
   @@id([userId, eventId])
   @@index([joinedAt, eventId])
   @@index([eventId])
+}
+
+model EventReferralCampaign {
+  eventId String @id
+  enabled Boolean @default(true)
+  event   event @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  links   EventReferralLink[]
+}
+
+model EventReferralLink {
+  eventId    String
+  referrerId String
+  code       String @unique @default(uuid())
+  campaign   EventReferralCampaign @relation(fields: [eventId], references: [eventId], onDelete: Cascade)
+  referrer   User @relation(fields: [referrerId], references: [id], onDelete: Cascade)
+  referrals  EventReferralAttribution[]
+
+  @@id([eventId, referrerId])
+  @@index([referrerId])
+}
+
+model EventReferralAttribution {
+  eventId    String
+  userId     String
+  referrerId String
+  registration userEvents @relation(fields: [userId, eventId], references: [userId, eventId], onDelete: Cascade)
+  link EventReferralLink @relation(fields: [eventId, referrerId], references: [eventId, referrerId], onDelete: Cascade)
+
+  @@id([userId, eventId])
+  @@index([eventId, referrerId])
 }
 
 model PostUpvote {

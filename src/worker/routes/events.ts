@@ -1,3 +1,4 @@
+import { directoryPage } from '../event-directory';
 import type { Prisma } from '@prisma/client';
 import { Hono } from 'hono';
 import type { Context } from 'hono';
@@ -5,6 +6,7 @@ import { z } from 'zod';
 import type { AppPrismaClient } from '../db';
 import type { HonoEnv } from '../types';
 import { authMiddleware, clubHeadAuthMiddleware, adminCoreAuthMiddleware, specificClubHeadAuthMiddleware, optionalUserId } from '../middleware/auth';
+import { clubTeamSelect, headEmails, isClubManager, managedByWhere, managerEmails } from '../utils/clubAuth';
 import { generateRequestId, jsonError } from '../utils/response';
 import { withRetry } from '../utils/retry';
 import { countTags, normalizeTag, parseTags } from '../eventTags';
@@ -20,6 +22,7 @@ import { announceNewEvent, announceSelect, isScheduled, parsePublishAt, publishE
 import { createEmailSender } from '../lib/email';
 import { unsubscribeUrl } from '../lib/unsubscribe';
 import { eventRegistrationEmail } from '../emails/eventRegistration';
+import { emptyReferralCounts, publicReferralLeaderboard, recordEventReferral, referralCounts, referralLeaderboard } from '../event-referrals';
 
 const router = new Hono<HonoEnv>();
 
@@ -49,16 +52,12 @@ async function notifyOrganisersOfRegistration(
       event.clubId
         ? prisma.clubs.findUnique({
             where: { id: event.clubId },
-            select: { founderEmail: true, coremember1: true, coremember2: true, coremember3: true },
+            select: clubTeamSelect,
           })
         : null,
       prisma.user.findUnique({ where: { id: input.attendeeId }, select: { name: true } }),
     ]);
-    const emails = club
-      ? [club.founderEmail, club.coremember1, club.coremember2, club.coremember3].filter(
-          (e: string | null): e is string => !!e && e !== 'none',
-        )
-      : [];
+    const emails = managerEmails(club);
     const managers = emails.length
       ? await prisma.user.findMany({
           where: { OR: emails.map((e) => ({ email: { equals: e, mode: 'insensitive' as const } })) },
@@ -137,6 +136,21 @@ router.get('/all', async (c) => {
   const prisma = c.get('prisma');
   try {
     const visible = publishedWhere();
+    if (c.req.query('view') === 'directory') {
+      if (!Number.isSafeInteger(page) || page > 100) return c.json({ msg: 'Invalid page' }, 400);
+      return c.json(await directoryPage(prisma, c.env.ALERTS_KV, visible, page));
+    }
+    // Mobile lists use the same ordering and pagination but never render attendee names or questions.
+    const cards = c.req.query('view') === 'cards';
+    const cardSelect = {
+      id: true, EventName: true, description: true, tagline: true, EventMode: true,
+      EventType: true, Venue: true, TeamSize: true, clubName: true, clubId: true,
+      prizes: true, startDate: true, endDate: true, applicationStatus: true,
+      applicationStartDate: true, applicationEndDate: true, university: true,
+      collegeStudentsOnly: true, participationFee: true, posterUrl: true, createdAt: true,
+      isPaid: true, Fees: true, maxParticipants: true, acceptanceBased: true,
+      coreTeamOnly: true, tags: true, publishAt: true,
+    } satisfies Prisma.eventSelect;
     const userId = await optionalUserId(c);
     const user = userId ? await prisma.user.findUnique({ where: { id: userId }, select: { collegeName: true } }) : null;
     if (user && !isPlaceholderCollege(user.collegeName)) {
@@ -156,8 +170,8 @@ router.get('/all', async (c) => {
         const ownTake = Math.max(0, Math.min(limit, ownCount - skip));
         const otherSkip = Math.max(0, skip - ownCount);
         const [own, other] = await Promise.all([
-          ownTake ? prisma.event.findMany({ where: ownCollege, take: ownTake, skip, orderBy: { createdAt: 'desc' }, select: { ...eventSelectBase, attendees: { where: { approvalStatus: 'approved' }, select: { user: { select: { name: true } } } } } }) : Promise.resolve([]),
-          ownTake < limit ? prisma.event.findMany({ where: otherColleges, take: limit - ownTake, skip: otherSkip, orderBy: { createdAt: 'desc' }, select: { ...eventSelectBase, attendees: { select: { user: { select: { name: true } } } } } }) : Promise.resolve([]),
+          ownTake ? prisma.event.findMany({ where: ownCollege, take: ownTake, skip, orderBy: { createdAt: 'desc' }, select: cards ? cardSelect : { ...eventSelectBase, attendees: { where: { approvalStatus: 'approved' }, select: { user: { select: { name: true } } } } } }) : Promise.resolve([]),
+          ownTake < limit ? prisma.event.findMany({ where: otherColleges, take: limit - ownTake, skip: otherSkip, orderBy: { createdAt: 'desc' }, select: cards ? cardSelect : { ...eventSelectBase, attendees: { select: { user: { select: { name: true } } } } } }) : Promise.resolve([]),
         ]);
         const response = [...own, ...other];
         return c.json({ msg: response.length ? 'found' : 'No events found', response, totalPages: Math.ceil(totalData / limit) }, 200);
@@ -166,7 +180,7 @@ router.get('/all', async (c) => {
     const [response, totalData] = await Promise.all([
       prisma.event.findMany({
         where: visible, take: limit, skip, orderBy: { createdAt: 'desc' as const },
-        select: { ...eventSelectBase, attendees: { select: { user: { select: { name: true } } } } },
+        select: cards ? cardSelect : { ...eventSelectBase, attendees: { select: { user: { select: { name: true } } } } },
       }),
       prisma.event.count({ where: visible }),
     ]);
@@ -358,14 +372,7 @@ router.get('/founder-event-count', authMiddleware, async (c) => {
     const user = await prisma.user.findUnique({ where: { id: c.get('userId') }, select: { email: true } });
     if (!user) return c.json({ count: 0 }, 200);
     const club = await prisma.clubs.findFirst({
-      where: {
-        OR: [
-          { founderEmail: { equals: user.email, mode: 'insensitive' } },
-          { coremember1: { equals: user.email, mode: 'insensitive' } },
-          { coremember2: { equals: user.email, mode: 'insensitive' } },
-          { coremember3: { equals: user.email, mode: 'insensitive' } },
-        ],
-      },
+      where: managedByWhere(c.get('userId'), user.email),
       select: { id: true },
     });
     const count = club ? await prisma.event.count({ where: { clubId: club.id } }) : 0;
@@ -377,18 +384,32 @@ router.get('/founder-event-count', authMiddleware, async (c) => {
 
 // ── GET /getSpeakers ──────────────────────────────────────────
 
+async function canViewEventDetails(c: Context<HonoEnv>, eventId: string): Promise<boolean> {
+  const prisma = c.get('prisma');
+  const event = await prisma.event.findUnique({ where: { id: eventId }, select: {
+    applicationStatus: true, publishAt: true, createdById: true,
+  } });
+  if (!event) return false;
+  if (event.applicationStatus !== 'draft' && !isScheduled(event)) return true;
+  const userId = await optionalUserId(c);
+  return Boolean(userId && (event.createdById === userId || (await managesEventClub(prisma, eventId, userId)).allowed));
+}
+
 router.get('/getSpeakers', async (c) => {
   const requestId = generateRequestId();
   const eventId = c.req.query('id') ?? '';
   if (!eventId) return jsonError(c, requestId, 'Event ID is required', 400);
   const prisma = c.get('prisma');
   try {
+    c.header('Cache-Control', 'private, no-store');
+    if (!(await canViewEventDetails(c, eventId))) return jsonError(c, requestId, 'Event not found', 404);
     const speakers = await withRetry(() => prisma.speakers.findMany({
       where: { eventId },
-      select: { id: true, profilePic: true, about: true, name: true, email: true, eventId: true },
+      select: { id: true, profilePic: true, about: true, name: true, eventId: true },
     }));
     // No speakers yet is a normal state: 200 with an empty list (callers use `speakers || []`).
-    return c.json({ msg: speakers.length ? 'speakers are there' : 'No speakers added for the event', speakers }, 200);
+    return c.json({ msg: speakers.length ? 'speakers are there' : 'No speakers added for the event',
+      speakers: speakers.map(({ id, profilePic, about, name, eventId }) => ({ id, profilePic, about, name, eventId })) }, 200);
   } catch (err: any) {
     return jsonError(c, requestId, 'internal server error', 500, err);
   }
@@ -491,11 +512,9 @@ const readJson = async (c: any): Promise<any> => {
 async function isEventClubCoreMember(prisma: any, clubId: string, userId: string): Promise<boolean> {
   const [user, club] = await Promise.all([
     prisma.user.findUnique({ where: { id: userId }, select: { email: true } }),
-    prisma.clubs.findUnique({ where: { id: clubId }, select: { founderEmail: true, coremember1: true, coremember2: true, coremember3: true } }),
+    prisma.clubs.findUnique({ where: { id: clubId }, select: clubTeamSelect }),
   ]);
-  const email = user?.email?.trim().toLowerCase();
-  return !!email && !!club && [club.founderEmail, club.coremember1, club.coremember2, club.coremember3]
-    .some((member: string | null) => member?.trim().toLowerCase() === email);
+  return isClubManager(club, userId, user?.email);
 }
 
 // Whether the user is the founder or a core member of the event's club.
@@ -503,18 +522,16 @@ const managesEventClub = async (prisma: any, eventId: string, userId: string) =>
   const [user, event] = await Promise.all([
     prisma.user.findUnique({ where: { id: userId }, select: { email: true } }),
     prisma.event.findUnique({ where: { id: eventId }, select: {
-      clubId: true, EventName: true, applicationStatus: true, coreTeamOnly: true, publishAt: true,
+      clubId: true, EventName: true, applicationStatus: true, coreTeamOnly: true, publishAt: true, endDate: true,
       coHosts: { where: { userId }, select: { userId: true }, take: 1 },
     } }),
   ]);
   if (!user || !event) return { user, event, allowed: false, manager: false };
   const club = await prisma.clubs.findUnique({
     where: { id: event.clubId },
-    select: { founderEmail: true, coremember1: true, coremember2: true, coremember3: true },
+    select: clubTeamSelect,
   });
-  const email = user.email?.trim().toLowerCase();
-  const manager = Boolean(email && club && [club.founderEmail, club.coremember1, club.coremember2, club.coremember3]
-    .some((member: string | null) => member?.trim().toLowerCase() === email));
+  const manager = isClubManager(club, userId, user.email);
   return { user, event, manager, allowed: manager || Boolean(event.coHosts?.length) };
 };
 
@@ -523,7 +540,7 @@ const managesEventClub = async (prisma: any, eventId: string, userId: string) =>
 // repeat polls only read messages. Denials are never remembered (a new
 // registrant gets in at once); closing the Lobby or changing co-hosts takes
 // effect within LOBBY_ACCESS_TTL_MS.
-type LobbyAccess = { founder?: string; core: (string | undefined)[]; hosts: Set<string>; createdById: string | null };
+type LobbyAccess = { founder?: string; heads: string[]; core: (string | undefined)[]; hosts: Set<string>; createdById: string | null };
 const LOBBY_ACCESS_TTL_MS = 30_000;
 const LOBBY_ACCESS_MAX = 2000;
 const lobbyAccess = new Map<string, { access: LobbyAccess; expires: number }>();
@@ -544,7 +561,7 @@ async function loadLobbyAccess(prisma: any, eventId: string, userId: string): Pr
   const event = await prisma.event.findUnique({
     where: { id: eventId },
     select: {
-      club: { select: { founderEmail: true, coremember1: true, coremember2: true, coremember3: true } },
+      club: { select: clubTeamSelect },
       chatEnabled: true, clubId: true, createdById: true,
       attendees: { where: { userId, approvalStatus: { in: ['approved', 'pending', 'waitlisted'] } }, take: 1, select: { userId: true } },
       coHosts: { select: { userId: true } },
@@ -553,6 +570,7 @@ async function loadLobbyAccess(prisma: any, eventId: string, userId: string): Pr
   if (!event?.chatEnabled) return 'closed';
   const access: LobbyAccess = {
     founder: normalizeEmail(event.club.founderEmail),
+    heads: headEmails(event.club),
     core: [event.club.coremember1, event.club.coremember2, event.club.coremember3].map(normalizeEmail),
     hosts: new Set(event.coHosts.map((host: { userId: string }) => host.userId)),
     createdById: event.createdById,
@@ -573,6 +591,7 @@ router.use('/event/:id/chat', authMiddleware, async (c, next) => {
   c.set('chatRoleFor', author => {
     const email = normalizeEmail(author.email);
     if (email && email === access.founder) return 'Club founder';
+    if (email && access.heads.includes(email)) return 'Club head';
     if (author.id === access.createdById || access.hosts.has(author.id)) return 'Organiser';
     if (email && access.core.includes(email)) return 'Core team';
     return 'Attendee';
@@ -958,6 +977,114 @@ function eventHasEnded(event: { endDate: string | null }) {
   return end !== null && end <= Date.now();
 }
 
+const referralEventSelect = { coreTeamOnly: true, applicationStatus: true, publishAt: true, endDate: true } as const;
+type ReferralEvent = Prisma.eventGetPayload<{ select: typeof referralEventSelect }>;
+
+function canShareReferral(event: ReferralEvent) {
+  return !event.coreTeamOnly && !isScheduled(event) && !eventHasEnded(event)
+    && event.applicationStatus !== 'draft' && event.applicationStatus !== 'cancelled';
+}
+
+async function lockReferralEvent(tx: Prisma.TransactionClient, eventId: string) {
+  const [event] = await tx.$queryRaw<ReferralEvent[]>`
+    SELECT "coreTeamOnly", "applicationStatus", "publishAt", "endDate"
+    FROM "event" WHERE "id" = ${eventId} FOR UPDATE
+  `;
+  return event;
+}
+
+router.get('/referrals/:eventId/me', authMiddleware, async (c) => {
+  const eventId = c.req.param('eventId');
+  const referrerId = c.get('userId');
+  const db = c.get('prisma');
+  const campaign = await db.eventReferralCampaign.findUnique({
+    where: { eventId }, select: { enabled: true, event: { select: referralEventSelect } },
+  });
+  if (!campaign || campaign.event.coreTeamOnly || isScheduled(campaign.event) || campaign.event.applicationStatus === 'draft') {
+    return c.json({ enabled: false, canShare: false, code: null, counts: emptyReferralCounts });
+  }
+  const link = await db.eventReferralLink.findUnique({
+    where: { eventId_referrerId: { eventId, referrerId } }, select: { code: true },
+  });
+  const canShare = campaign.enabled && canShareReferral(campaign.event);
+  const counts = link ? await referralCounts(db, eventId, referrerId) : emptyReferralCounts;
+  return c.json({ enabled: campaign.enabled, canShare, code: canShare ? link?.code ?? null : null, counts });
+});
+
+router.get('/referrals/:eventId/leaderboard', async (c) => {
+  const eventId = c.req.param('eventId');
+  const db = c.get('prisma');
+  c.header('Cache-Control', 'no-store');
+  const campaign = await db.eventReferralCampaign.findUnique({
+    where: { eventId }, select: { enabled: true, event: { select: referralEventSelect } },
+  });
+  const event = campaign?.event;
+  if (!campaign?.enabled || !event || event.coreTeamOnly || isScheduled(event)
+      || event.applicationStatus === 'draft' || event.applicationStatus === 'cancelled') {
+    return c.json({ enabled: false, leaders: [] });
+  }
+  return c.json({ enabled: true, leaders: await publicReferralLeaderboard(db, eventId) });
+});
+
+router.post('/referrals/:eventId/me', authMiddleware, async (c) => {
+  const eventId = c.req.param('eventId');
+  const referrerId = c.get('userId');
+  const db = c.get('prisma');
+  const link = await db.$transaction(async (tx) => {
+    const event = await lockReferralEvent(tx, eventId);
+    if (!event || !canShareReferral(event)) return null;
+    const campaign = await tx.eventReferralCampaign.findUnique({ where: { eventId }, select: { enabled: true } });
+    if (!campaign?.enabled) return null;
+    return tx.eventReferralLink.upsert({
+      where: { eventId_referrerId: { eventId, referrerId } },
+      create: { eventId, referrerId },
+      update: {},
+      select: { code: true },
+    });
+  });
+  return link ? c.json(link) : c.json({ msg: 'Referral links are unavailable for this event.' }, 409);
+});
+
+router.get('/eventQueue/:eventId/referrals', authMiddleware, async (c) => {
+  const eventId = c.req.param('eventId');
+  const db = c.get('prisma');
+  const { event, allowed, manager } = await managesEventClub(db, eventId, c.get('userId'));
+  if (!event) return c.json({ msg: 'Event not found' }, 404);
+  if (!allowed) return c.json({ msg: 'Only event organizers can view referrals' }, 403);
+  const campaign = await db.eventReferralCampaign.findUnique({ where: { eventId }, select: { enabled: true } });
+  const [counts, leaders] = campaign
+    ? await Promise.all([referralCounts(db, eventId), referralLeaderboard(db, eventId)])
+    : [emptyReferralCounts, []];
+  return c.json({
+    enabled: campaign?.enabled ?? false,
+    canEdit: manager && Boolean(campaign?.enabled || canShareReferral(event)),
+    counts,
+    leaders,
+  });
+});
+
+router.put('/eventQueue/:eventId/referrals', authMiddleware, async (c) => {
+  const eventId = c.req.param('eventId');
+  const db = c.get('prisma');
+  const parsed = z.object({ enabled: z.boolean() }).safeParse(await readJson(c));
+  if (!parsed.success) return c.json({ msg: 'Choose whether to enable referrals' }, 400);
+  const { event, manager } = await managesEventClub(db, eventId, c.get('userId'));
+  if (!event) return c.json({ msg: 'Event not found' }, 404);
+  if (!manager) return c.json({ msg: 'Only event managers can change referrals' }, 403);
+  const { enabled } = parsed.data;
+  const saved = await db.$transaction(async (tx) => {
+    const current = await lockReferralEvent(tx, eventId);
+    if (!current || (enabled && !canShareReferral(current))) return false;
+    if (enabled) {
+      await tx.eventReferralCampaign.upsert({ where: { eventId }, create: { eventId }, update: { enabled } });
+    } else {
+      await tx.eventReferralCampaign.updateMany({ where: { eventId }, data: { enabled } });
+    }
+    return true;
+  });
+  return saved ? c.json({ enabled }) : c.json({ msg: 'Referrals are available for published public events.' }, 409);
+});
+
 type SeatEvent = Pick<Prisma.eventGetPayload<Record<string, never>>, 'id' | 'EventName' | 'maxParticipants' | 'endDate' | 'isPaid' | 'acceptanceBased' | 'autoApproveSameCollege' | 'university' | 'applicationStatus'>;
 
 function autoApproves(event: SeatEvent, college: string | null | undefined) {
@@ -1165,6 +1292,7 @@ async function registerEvent(c: Context<HonoEnv>, body: any, legacy = false) {
         },
         select: { userId: true, eventId: true, uniquePassId: true, paymentStatus: true, approvalStatus: true },
       });
+      if (canShareReferral(event)) await recordEventReferral(tx, eventId, userId, body.referralCodes);
       if (answers.size) await tx.registrationAnswer.createMany({
         data: [...answers].map(([questionId, answer]) => ({ questionId, userId, eventId, answer })),
       });
@@ -1491,8 +1619,8 @@ router.get('/:eventId/judges', async (c) => {
   const eventId = c.req.param('eventId');
   const prisma = c.get('prisma');
   try {
-    const event = await prisma.event.findUnique({ where: { id: eventId }, select: { id: true } });
-    if (!event) return jsonError(c, requestId, 'Event not found', 404);
+    c.header('Cache-Control', 'private, no-store');
+    if (!(await canViewEventDetails(c, eventId))) return jsonError(c, requestId, 'Event not found', 404);
     const data = await prisma.judges.findMany({ where: { eventId }, orderBy: { createdAt: 'desc' } });
     return c.json({ msg: 'Judges fetched successfully', data }, 200);
   } catch (err: any) {
@@ -2103,6 +2231,8 @@ router.get('/schedule/:eventId', async (c) => {
   const eventId = c.req.param('eventId');
   const prisma = c.get('prisma');
   try {
+    c.header('Cache-Control', 'private, no-store');
+    if (!(await canViewEventDetails(c, eventId))) return jsonError(c, requestId, 'Event not found', 404);
     const days = await withRetry(() => prisma.scheduleDay.findMany({
       where: { eventId },
       include: { sessions: true },
