@@ -1,11 +1,11 @@
 import { Hono } from 'hono';
 import { readCache } from '../middleware/read-cache';
 import type { HonoEnv } from '../types';
-import { authMiddleware } from '../middleware/auth';
+import { authMiddleware, isAdminEmail, optionalUserId } from '../middleware/auth';
 import { generateRequestId, jsonError } from '../utils/response';
 import { logger } from '../logger';
 import { rateLimiter } from '../middleware/ratelimit';
-import { founderClub, ownedClub, DEFAULT_HEAD_TITLE, MAX_CLUB_HEADS } from '../utils/clubAuth';
+import { founderClub, isClubManager, ownedClub, DEFAULT_HEAD_TITLE, MAX_CLUB_HEADS } from '../utils/clubAuth';
 import { sameCollege } from '../utils/college';
 import { addCoreMembersByEmail, parseEmails, settleLegacyClubInvites } from '../coreInvites';
 import { queueClubEmail } from '../clubEmail';
@@ -74,6 +74,36 @@ function withAllMembers<M extends { id: string }, T extends { members: M[]; memb
   return { ...rest, members: [...byId.values()] };
 }
 
+// ── Email privacy ─────────────────────────────────────────────
+// Club routes are public, so they never return the founder's, faculty's, core
+// members' or members' emails. The founder is identified by id and name
+// instead. Only the club's own heads and core members (and site admins) get
+// the emails, on GET /:id, because the manage screens need them.
+
+type WithEmail = { id: string; email?: string | null; name?: string | null };
+
+export function redactClubEmails<T extends { founderEmail?: string | null; members?: WithEmail[] }>(
+  club: T,
+  founderUserId?: string | null,
+) {
+  const founderEmail = club.founderEmail?.trim().toLowerCase() || null;
+  const members = club.members ?? [];
+  const founder =
+    (founderUserId ? members.find((m) => m.id === founderUserId) : undefined) ??
+    (founderEmail ? members.find((m) => m.email?.trim().toLowerCase() === founderEmail) : undefined);
+  const {
+    founderEmail: _founderEmail, facultyEmail: _facultyEmail,
+    coremember1: _c1, coremember2: _c2, coremember3: _c3, ...rest
+  } = club as T & { facultyEmail?: unknown; coremember1?: unknown; coremember2?: unknown; coremember3?: unknown };
+  return {
+    ...rest,
+    founderId: founder?.id ?? founderUserId ?? null,
+    founderName: founder?.name ?? null,
+    members: members.map(({ email: _email, ...m }) =>
+      founder && m.id === founder.id ? { ...m, role: 'founder' as const } : m),
+  };
+}
+
 // ── GET /getAll ───────────────────────────────────────────────
 
 router.get('/getAll', async (c) => {
@@ -88,7 +118,7 @@ router.get('/getAll', async (c) => {
       prisma.clubs.findMany({ skip, take: limit, select: clubSelectWithMembers, orderBy: [{ createdAt: 'desc' as const }, { id: 'asc' as const }] }),
       prisma.clubs.count(),
     ]);
-    return c.json({ resp: resp.map(withAllMembers), totalPages: Math.ceil(totalData / limit) }, 200);
+    return c.json({ resp: resp.map((club) => redactClubEmails(withAllMembers(club))), totalPages: Math.ceil(totalData / limit) }, 200);
   } catch (err: any) {
     return jsonError(c, requestId, 'Error fetching clubs', 500, err);
   }
@@ -135,7 +165,7 @@ router.get('/getClub', async (c) => {
         },
       });
       if (!club) return jsonError(c, requestId, 'no such club', 404);
-      return c.json({ msg: 'club found', response: withAllMembers(club), requestId }, 200);
+      return c.json({ msg: 'club found', response: redactClubEmails(withAllMembers(club)), requestId }, 200);
     }
     if (name && collegeName) {
       const response = await prisma.clubs.findFirst({ where: { name, collegeName }, select: clubSelectBase });
@@ -143,7 +173,8 @@ router.get('/getClub', async (c) => {
       return c.json({ msg: 'club found', response, requestId }, 200);
     }
     if (collegeName) {
-      const response = (await prisma.clubs.findMany({ where: { collegeName }, select: clubSelectWithMembers, orderBy: { createdAt: 'desc' } })).map(withAllMembers);
+      const response = (await prisma.clubs.findMany({ where: { collegeName }, select: clubSelectWithMembers, orderBy: { createdAt: 'desc' } }))
+        .map((club) => redactClubEmails(withAllMembers(club)));
       if (!response || response.length === 0) return c.json({ msg: 'no clubs found for this college', requestId }, 200);
       return c.json({ msg: 'clubs found', response, count: response.length, requestId }, 200);
     }
@@ -167,7 +198,7 @@ router.get('/getClubs/:college', async (c) => {
   const clubs = (await prisma.clubs.findMany({
     where: { collegeName: { contains: collegeName, mode: 'insensitive' as const } },
     select: clubSelectWithMembers, orderBy: { createdAt: 'desc' as const },
-  })).map(withAllMembers);
+  })).map((club) => redactClubEmails(withAllMembers(club)));
   return c.json({ msg: `Clubs for ${collegeName} found`, clubs, count: clubs.length, requestId }, 200);
 });
 
@@ -179,7 +210,8 @@ router.get('/:id', async (c) => {
   if (!clubId?.trim()) return jsonError(c, requestId, 'Club ID is required', 400);
   const prisma = c.get('prisma');
   try {
-    const club = await prisma.clubs.findUnique({
+    const viewerId = await optionalUserId(c);
+    const [club, viewer] = await Promise.all([prisma.clubs.findUnique({
       where: { id: clubId },
       select: {
         ...clubSelectBase, founderEmail: true, clubContact: true, requirements: true,
@@ -198,8 +230,14 @@ router.get('/:id', async (c) => {
         parentClub: { select: { id: true, name: true, profilePicUrl: true } },
         subClubs: { select: { id: true, name: true, profilePicUrl: true, type: true }, orderBy: { name: 'asc' } },
       },
-    });
+    }),
+      viewerId ? prisma.user.findUnique({ where: { id: viewerId }, select: { id: true, email: true } }) : null,
+    ]);
     if (!club) return jsonError(c, requestId, 'Club not found', 404);
+    // Signed-in answers depend on who is asking: keep them out of shared caches.
+    if (viewerId) c.header('Cache-Control', 'private, no-store');
+    c.header('Vary', 'Authorization');
+    const seesEmails = !!viewer && (isClubManager(club, viewer.id, viewer.email) || isAdminEmail(c.env, viewer.email));
     // Heads are listed without emails; founder first.
     const founder = club.founderEmail?.trim().toLowerCase();
     const heads = (club.heads ?? [])
@@ -207,7 +245,16 @@ router.get('/:id', async (c) => {
         profileAvatar: h.user?.profileAvatar ?? null, isFounder: h.user?.email?.toLowerCase() === founder, createdAt: h.createdAt }))
       .sort((a: any, b: any) => Number(b.isFounder) - Number(a.isFounder) || +new Date(a.createdAt) - +new Date(b.createdAt))
       .map(({ createdAt: _createdAt, ...h }: any) => h);
-    return c.json({ msg: 'Club details retrieved successfully', club: { ...withAllMembers(club), heads, maxHeads: MAX_CLUB_HEADS }, requestId }, 200);
+    const founderUserId = club.heads?.find((h: any) => h.user?.email?.toLowerCase() === founder)?.userId ?? null;
+    const merged = { ...withAllMembers(club), heads: undefined };
+    const redacted = redactClubEmails(merged, founderUserId);
+    const body = seesEmails
+      ? {
+          ...merged, founderId: redacted.founderId, founderName: redacted.founderName,
+          members: merged.members.map((m: any) => (m.id === redacted.founderId ? { ...m, role: 'founder' } : m)),
+        }
+      : redacted;
+    return c.json({ msg: 'Club details retrieved successfully', club: { ...body, heads, maxHeads: MAX_CLUB_HEADS }, requestId }, 200);
   } catch (err: any) {
     return jsonError(c, requestId, 'Error retrieving club details', 500, err);
   }
