@@ -74,8 +74,7 @@ simple = { limit = 100, period = 60 }
 
 [vars]
 ZEPTOMAIL_API_URL = "https://cpaas.zoho.in/v1.1/email"
-MAIL_FROM = "noreply@mail.zynvosocial.com"
-MAIL_FROM_NAME = "ZynvoSocial"
+MAIL_FROM = "Zynvo <team@zynvosocial.com>"
 MAIL_REPLY_TO = "team@zynvosocial.com"
 PLAY_STORE_URL = "https://play.google.com/store/apps/details?id=com.zynvosocial.app"
 WELCOME_EMAIL_ENABLED = "true"
@@ -162,8 +161,7 @@ id = "00000000000000000000000000000000"
 
 [env.production.vars]
 ZEPTOMAIL_API_URL = "https://cpaas.zoho.in/v1.1/email"
-MAIL_FROM = "noreply@mail.zynvosocial.com"
-MAIL_FROM_NAME = "ZynvoSocial"
+MAIL_FROM = "Zynvo <team@zynvosocial.com>"
 MAIL_REPLY_TO = "team@zynvosocial.com"
 PLAY_STORE_URL = "https://play.google.com/store/apps/details?id=com.zynvosocial.app"
 WELCOME_EMAIL_ENABLED = "true"
@@ -173,8 +171,7 @@ MAINTENANCE_MODE = "false"
 
 [env.staging.vars]
 ZEPTOMAIL_API_URL = "https://cpaas.zoho.in/v1.1/email"
-MAIL_FROM = "noreply@mail.zynvosocial.com"
-MAIL_FROM_NAME = "ZynvoSocial"
+MAIL_FROM = "Zynvo <team@zynvosocial.com>"
 MAIL_REPLY_TO = "team@zynvosocial.com"
 PLAY_STORE_URL = "https://play.google.com/store/apps/details?id=com.zynvosocial.app"
 WELCOME_EMAIL_ENABLED = "true"

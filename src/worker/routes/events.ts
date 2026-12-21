@@ -1212,12 +1212,11 @@ async function sendRegistrationEmail(
     playStoreUrl:
       env.PLAY_STORE_URL ||
       'https://play.google.com/store/apps/details?id=com.zynvosocial.app',
-    unsubscribeUrl: await unsubscribeUrl(user.email, env),
   });
+  // Transactional confirmation: no unsubscribe footer or opt-out check.
   await createEmailSender(env, prisma)({
     to: user.email,
     toName: firstName,
-    marketing: true,
     ...template,
   });
 }

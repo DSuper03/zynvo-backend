@@ -9,8 +9,8 @@ import { turnstileGuard } from '../turnstile';
 import { generateRequestId, jsonError } from '../utils/response';
 import { logger } from '../logger';
 import { sendMail } from '../mail';
-import { getResendVerificationEmailHTML, getSignupVerificationEmailHTML } from '../emails/verification';
-import { generateResetLinkEmailHtml } from '../emails/password';
+import { signupVerificationEmail, resendVerificationEmail } from '../emails/verification';
+import { resetPasswordEmail } from '../emails/password';
 import { verifyClerkSession, isClerkConfigured, setClerkPassword, ensureClerkUserForEmail, type ClerkSession } from '../clerk';
 import { convertPendingCoreInvites } from '../coreInvites';
 import { cleanCollegeName, isPlaceholderCollege } from '../utils/college';
@@ -85,8 +85,8 @@ router.post('/signup', rateLimiter(20), turnstileGuard, async (c) => {
     const url = `${appOrigin(c)}/verification-mail?token=${vToken}&email=${encodeURIComponent(email)}`;
     const sent = await sendMail(c.env, {
       to: email,
-      subject: 'Verify your Zynvo account',
-      html: getSignupVerificationEmailHTML(newUser.name ?? name, url),
+      toName: newUser.name ?? name,
+      ...signupVerificationEmail(newUser.name ?? name, url),
     });
     if (!sent) logger.error(`[${requestId}] signup verification email failed`, { email });
 
@@ -355,8 +355,8 @@ router.post('/forgot', rateLimiter(5), turnstileGuard, async (c) => {
     const url = `${appOrigin(c)}/auth/reset-password?token=${resetToken}&email=${encodeURIComponent(email)}`;
     const sent = await sendMail(c.env, {
       to: email,
-      subject: 'Reset your Zynvo password',
-      html: generateResetLinkEmailHtml(user.name ?? 'User', url),
+      toName: user.name ?? email,
+      ...resetPasswordEmail(user.name ?? '', url),
     });
     if (!sent) return jsonError(c, requestId, 'error in sending mail', 400);
     return generic;
@@ -517,8 +517,8 @@ router.post('/ResendEmail', rateLimiter(5), turnstileGuard, async (c) => {
     const url = `${appOrigin(c)}/verification-mail?token=${vToken}&email=${encodeURIComponent(email)}`;
     const sent = await sendMail(c.env, {
       to: email,
-      subject: 'One click away from greatness (seriously, just one)',
-      html: getResendVerificationEmailHTML(user.name, url),
+      toName: user.name,
+      ...resendVerificationEmail(user.name, url),
     });
     if (!sent) return jsonError(c, requestId, 'Error in sending mail', 400);
     return c.json({ msg: 'Email sent successfully' }, 200);
