@@ -190,6 +190,11 @@ export function createFakePrisma() {
       [(rows, c) => c.status === 'PENDING' &&
         rows.some((r) => r.status === 'PENDING' && r.clubId === c.clubId && r.email === c.email)],
     ),
+    clubHeadInvite: new Model(
+      () => ({ status: 'PENDING', createdAt: new Date(), title: 'Club Head', makeFounder: false, replacesUserId: null }),
+      [(rows, c) => c.status === 'PENDING' &&
+        rows.some((r) => r.status === 'PENDING' && r.clubId === c.clubId && r.email === c.email)],
+    ),
     userClubMembership: new Model(() => ({ joinedAt: new Date() })),
     notification: new Model(() => ({ read: false, createdAt: new Date() })),
     deviceToken: new Model(),

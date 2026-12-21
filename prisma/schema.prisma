@@ -68,6 +68,7 @@ model User {
   blockedBy     UserBlock[]     @relation("UserBlockedBy")
   teamJoinRequests TeamJoinRequest[] @relation("TeamJoinRequester")
   coreInvitesSent  ClubCoreInvite[]  @relation("CoreInviteSender")
+  headInvitesSent  ClubHeadInvite[]  @relation("HeadInviteSender")
   clubHeadRoles    ClubHead[]        @relation("ClubHeadUser")
   clubHeadsAdded   ClubHead[]        @relation("ClubHeadAddedBy")
   clubLinkRequests ClubLinkRequest[] @relation("ClubLinkRequester")
@@ -153,6 +154,7 @@ model clubs {
   announcements clubAnnouncement[]
   events        event[]
   coreInvites   ClubCoreInvite[]
+  headInvites   ClubHeadInvite[]
   /// Up to three club heads with titles chosen by the club. The founder is always one of them.
   heads         ClubHead[]
   /// Display-only grouping, e.g. Moksha under Eclectica. Gives the parent no rights over the sub-club.
@@ -782,6 +784,29 @@ model ClubCoreInvite {
   @@unique([clubId, email], map: "ClubCoreInvite_clubId_email_pending_key", where: raw("status = 'PENDING'"))
   @@index([email, status])
   @@index([clubId, status])
+}
+
+// A club-head seat reserved for an email that has no account yet. It turns
+// into a ClubHead when that email signs in verified (see headInvites.ts).
+// makeFounder also moves the club's founder to the invitee, and
+// replacesUserId frees a placeholder head's seat at the same moment.
+model ClubHeadInvite {
+  id             String           @id @default(uuid())
+  clubId         String
+  email          String // lowercased
+  title          String           @default("Club Head")
+  makeFounder    Boolean          @default(false)
+  replacesUserId String?
+  invitedById    String
+  status         CoreInviteStatus @default(PENDING)
+  expiresAt      DateTime
+  createdAt      DateTime         @default(now())
+
+  club      clubs @relation(fields: [clubId], references: [id], onDelete: Cascade)
+  invitedBy User  @relation("HeadInviteSender", fields: [invitedById], references: [id], onDelete: Cascade)
+
+  @@unique([clubId, email], map: "ClubHeadInvite_clubId_email_pending_key", where: raw("status = 'PENDING'"))
+  @@index([email, status])
 }
 
 // Campus Drop: one surprise question a day, pushed at a random minute between

@@ -20,6 +20,7 @@ import {
 } from './emails/coreTeam';
 import { queueClubEmail, sendClubEmail } from './clubEmail';
 import { logger } from './logger';
+import { convertPendingHeadInvites } from './headInvites';
 
 export const CORE_SLOTS = ['coremember1', 'coremember2', 'coremember3'] as const;
 export const MAX_EMAILS_PER_REQUEST = 20;
@@ -324,5 +325,7 @@ export async function convertPendingCoreInvites(
   } catch (err: any) {
     logger.error('convertPendingCoreInvites failed', { error: err?.message, userId: user.id });
   }
+  // Same proof of email, so pending head invites convert here too.
+  await convertPendingHeadInvites(prisma, env, user, context);
   return joined;
 }
