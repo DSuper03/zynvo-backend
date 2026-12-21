@@ -29,7 +29,8 @@ Deployment:
    or `--env staging` when deploying that named environment).
 3. Review `wrangler.toml` vars for the target environment and deploy the Worker.
    `ZEPTOMAIL_API_URL` defaults to `https://cpaas.zoho.in/v1.1/email`;
-   `MAIL_FROM=noreply@mail.zynvosocial.com`, `MAIL_FROM_NAME=ZynvoSocial`,
+   `MAIL_FROM="Zynvo <team@zynvosocial.com>"` (the display name is part of
+   the value; a bare address also works),
    `MAIL_REPLY_TO=team@zynvosocial.com`. Set `PLAY_STORE_URL` to your Play Store
    listing (the checked-in value matches the existing app link). Set
    `WELCOME_EMAIL_ENABLED=true`; set it to `false` to stop welcome sends.

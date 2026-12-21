@@ -6,6 +6,22 @@ import {
   type UnsubscribePrisma,
 } from './unsubscribe';
 
+/** Sender for every outgoing email. Override with MAIL_FROM. */
+export const DEFAULT_MAIL_FROM = 'Zynvo <team@zynvosocial.com>';
+/** Replies land here unless a send sets its own Reply-To. */
+export const DEFAULT_REPLY_TO = 'team@zynvosocial.com';
+
+/**
+ * Parse MAIL_FROM: either "Display Name <address>" or a bare address. A bare
+ * address takes its name from MAIL_FROM_NAME (older configs) or "Zynvo".
+ */
+export function parseSender(value?: string, fallbackName?: string): { address: string; name: string } {
+  const raw = (value || DEFAULT_MAIL_FROM).trim();
+  const match = raw.match(/^"?([^"<]*?)"?\s*<\s*([^<>\s]+@[^<>\s]+)\s*>$/);
+  if (match) return { address: match[2], name: match[1].trim() || fallbackName || 'Zynvo' };
+  return { address: raw, name: fallbackName || 'Zynvo' };
+}
+
 export interface EmailEnv extends UnsubscribeEnv {
   ZEPTOMAIL_TOKEN?: string;
   ZEPTOMAIL_API_URL?: string;
@@ -26,7 +42,11 @@ export interface EmailMessage {
   headers?: Record<string, string>;
 }
 
-/** Product mail only. Bind Worker configuration once, then reuse sendEmail. */
+/**
+ * The one ZeptoMail sender. Every email gets the From address from MAIL_FROM
+ * and a Reply-To (MAIL_REPLY_TO, or the message's own replyTo). Bind Worker
+ * configuration once, then reuse sendEmail.
+ */
 export function createEmailSender(
   env: EmailEnv,
   prisma?: UnsubscribePrisma
@@ -46,6 +66,7 @@ export function createEmailSender(
       };
     }
 
+    const sender = parseSender(env.MAIL_FROM, env.MAIL_FROM_NAME);
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 10_000);
     try {
@@ -60,21 +81,16 @@ export function createEmailSender(
             Authorization: `Zoho-enczapikey ${env.ZEPTOMAIL_TOKEN}`,
           },
           body: JSON.stringify({
-            from: {
-              address: env.MAIL_FROM || 'noreply@mail.zynvosocial.com',
-              name: env.MAIL_FROM_NAME || 'ZynvoSocial',
-            },
+            from: sender,
             to: [
               { email_address: { address: message.to, name: message.toName } },
             ],
+            // A send-specific Reply-To (e.g. the person who sent feedback) has
+            // no display name; the default team inbox uses the sender's name.
             reply_to: [
-              {
-                address:
-                  message.replyTo ||
-                  env.MAIL_REPLY_TO ||
-                  'team@zynvosocial.com',
-                name: 'ZynvoSocial Team',
-              },
+              message.replyTo
+                ? { address: message.replyTo }
+                : { address: env.MAIL_REPLY_TO || DEFAULT_REPLY_TO, name: sender.name },
             ],
             subject: message.subject,
             htmlbody: message.html,
