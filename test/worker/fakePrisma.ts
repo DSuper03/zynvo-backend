@@ -131,9 +131,16 @@ class Model {
 class ClubsModel extends Model {
   constructor(defaults: () => Row, private decorate: (row: Row) => Row) { super(defaults); }
   private view() { return this.rows.map((r) => this.decorate(r)); }
-  async findUnique({ where }: Row) { return this.view().find((r) => matches(r, where)) ?? null; }
-  async findFirst({ where }: Row = {}) { return this.view().find((r) => matches(r, where)) ?? null; }
-  async findMany({ where }: Row = {}) { return this.view().filter((r) => matches(r, where)); }
+  // Top-level `select` is applied (nested selects are not), so responses carry
+  // only the fields the real query would return.
+  private pick(row: Row | undefined, select?: Row) {
+    if (!row) return null;
+    if (!select) return row;
+    return Object.fromEntries(Object.keys(select).filter((k) => select[k]).map((k) => [k, row[k]]));
+  }
+  async findUnique({ where, select }: Row) { return this.pick(this.view().find((r) => matches(r, where)), select); }
+  async findFirst({ where, select }: Row = {}) { return this.pick(this.view().find((r) => matches(r, where)), select); }
+  async findMany({ where, select }: Row = {}) { return this.view().filter((r) => matches(r, where)).map((r) => this.pick(r, select)); }
   async count({ where }: Row = {}) { return this.view().filter((r) => matches(r, where)).length; }
 }
 
@@ -164,6 +171,9 @@ export function createFakePrisma() {
         .map((h) => ({ ...h, user: db.user.rows.find((u) => u.id === h.userId) ?? null })),
       parentClub: row.parentClubId ? db.clubs.rows.find((c) => c.id === row.parentClubId) ?? null : null,
       subClubs: db.clubs.rows.filter((c) => c.parentClubId === row.id),
+      members: db.user.rows.filter((u) => u.clubId === row.id),
+      memberships: db.userClubMembership.rows.filter((m) => m.clubId === row.id)
+        .map((m) => ({ user: db.user.rows.find((u) => u.id === m.userId) ?? null })),
     })),
     clubHead: new Model(
       () => ({ title: 'Club Head', createdAt: new Date(), addedById: null }),
