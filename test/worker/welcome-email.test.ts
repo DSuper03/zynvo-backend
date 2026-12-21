@@ -42,11 +42,9 @@ describe('sendEmail', () => {
       Authorization: 'Zoho-enczapikey test-token',
     });
     expect(JSON.parse(init.body)).toEqual({
-      from: { address: 'noreply@mail.zynvosocial.com', name: 'ZynvoSocial' },
+      from: { address: 'team@zynvosocial.com', name: 'Zynvo' },
       to: [{ email_address: { address: message.to, name: 'Ada' } }],
-      reply_to: [
-        { address: 'team@zynvosocial.com', name: 'ZynvoSocial Team' },
-      ],
+      reply_to: [{ address: 'team@zynvosocial.com', name: 'Zynvo' }],
       subject: 'Hi',
       htmlbody: message.html,
       textbody: 'Hi',
@@ -239,14 +237,27 @@ it('preserves punctuation and non-ASCII names in both email bodies over JSON', a
   );
   const body = JSON.parse(wire);
   expect(body.htmlbody).toContain('<meta charset="utf-8">');
-  expect(body.htmlbody).toContain('&rsquo;');
-  expect(body.htmlbody).toContain('&mdash; Team ZynvoSocial');
-  expect(body.htmlbody).toContain('ZynvoSocial &middot; zynvosocial.com');
-  expect(body.htmlbody).toContain(
-    'src="https://www.zynvosocial.com/zynvo-new-logo.png"'
-  );
-  expect(body.textbody).toContain('what\u2019s');
-  expect(body.textbody).toContain('\u2014 Team ZynvoSocial');
-  expect(body.textbody).toContain('ZynvoSocial \u00b7 zynvosocial.com');
-  expect(body.textbody).toContain('Jos\u00e9');
+  expect(body.htmlbody).toContain('Hi Jos\u00e9,');
+  expect(body.htmlbody).toContain('Team Zynvo');
+  // Transactional: no images, no unsubscribe footer, exactly one link.
+  expect(body.htmlbody).not.toMatch(/<img|unsubscribe/i);
+  expect(body.htmlbody.match(/<a /g)).toHaveLength(1);
+  expect(body.textbody).toContain('Hi Jos\u00e9,');
+  expect(body.textbody).toContain(env.PLAY_STORE_URL);
+  expect(body.textbody).toContain('Team Zynvo');
+});
+
+describe('sender configuration', () => {
+  it('reads "Name <address>" from MAIL_FROM, and a bare address with MAIL_FROM_NAME', async () => {
+    const fetch = vi.fn().mockImplementation(async () => Response.json({ data: [{ code: 'EM_104' }] }, { status: 201 }));
+    vi.stubGlobal('fetch', fetch);
+    await createEmailSender({ ...env, MAIL_FROM: 'Zynvo Team <hello@zynvosocial.com>' })(message);
+    await createEmailSender({ ...env, MAIL_FROM: 'old@zynvosocial.com', MAIL_FROM_NAME: 'Old' })(message);
+    await createEmailSender({ ...env, MAIL_REPLY_TO: 'help@zynvosocial.com' })({ ...message, replyTo: 'student@example.com' });
+    const bodies = fetch.mock.calls.map(([, init]) => JSON.parse(init.body));
+    expect(bodies[0].from).toEqual({ address: 'hello@zynvosocial.com', name: 'Zynvo Team' });
+    expect(bodies[1].from).toEqual({ address: 'old@zynvosocial.com', name: 'Old' });
+    // A send-specific Reply-To wins over MAIL_REPLY_TO.
+    expect(bodies[2].reply_to).toEqual([{ address: 'student@example.com' }]);
+  });
 });

@@ -1,11 +1,10 @@
-import { createEmailSender } from '../lib/email';
 import { Hono } from 'hono';
 import type { HonoEnv } from '../types';
 import { authMiddleware } from '../middleware/auth';
 import { rateLimiter } from '../middleware/ratelimit';
 import { turnstileGuard } from '../turnstile';
 import { generateRequestId, jsonError } from '../utils/response';
-import { sendMail, escapeHtml, CONTACT_INBOX, DEFAULT_CONTACT_FROM } from '../mail';
+import { sendMail, escapeHtml, CONTACT_INBOX } from '../mail';
 import { logger } from '../logger';
 
 const router = new Hono<HonoEnv>();
@@ -22,14 +21,18 @@ router.post('/contact', rateLimiter(5), turnstileGuard, async (c) => {
   if (!message || !subject) return jsonError(c, requestId, 'subject and message are required', 400);
 
   try {
+    const validEmail = typeof email === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
     const sent = await sendMail(c.env, {
       to: CONTACT_INBOX,
-      from: c.env.SENDGRID_CONTACT_FROM ?? DEFAULT_CONTACT_FROM,
-      subject: String(subject),
+      toName: 'Zynvo Team',
+      // Replying goes straight to the person who wrote in.
+      replyTo: validEmail ? email.trim() : undefined,
+      subject: String(subject).replace(/[\r\n]+/g, ' ').slice(0, 200),
       html: `
-        <h1>Message received from ${escapeHtml(name)} (${escapeHtml(email)})</h1>
-        <h3>Message : ${escapeHtml(message)}</h3>
+        <p>Message from ${escapeHtml(name)} (${escapeHtml(email)}):</p>
+        <p>${escapeHtml(message)}</p>
       `,
+      text: `Message from ${name ?? ''} (${email ?? ''}):\n\n${message}`,
     });
     if (!sent) return jsonError(c, requestId, 'some error occured', 400);
     return c.json({ msg: 'sent' }, 200);
@@ -65,29 +68,20 @@ router.post('/feedback', authMiddleware, rateLimiter(5), async (c) => {
         ${improvements ? `<p><strong>Suggested Improvements:</strong><br>${escapeHtml(improvements)}</p>` : ''}
       `;
     try {
-      if (c.env.ZEPTOMAIL_TOKEN) {
-        await createEmailSender(c.env)({
-          to: FEEDBACK_INBOX,
-          toName: 'ZynvoSocial Team',
-          replyTo: user.email,
-          subject: title,
-          html,
-          text: [
-            `From: ${user.name || ''} (${user.email})`,
-            `Category: ${category || 'Feedback'}`,
-            description,
-            improvements && `Suggested improvements: ${improvements}`,
-          ].filter(Boolean).join('\n\n'),
-        });
-      } else {
-        const sent = await sendMail(c.env, {
-          to: FEEDBACK_INBOX,
-          from: c.env.SENDGRID_CONTACT_FROM ?? DEFAULT_CONTACT_FROM,
-          subject: title,
-          html,
-        });
-        if (!sent) throw new Error('Feedback delivery failed');
-      }
+      const sent = await sendMail(c.env, {
+        to: FEEDBACK_INBOX,
+        toName: 'Zynvo Team',
+        replyTo: user.email,
+        subject: title,
+        html,
+        text: [
+          `From: ${user.name || ''} (${user.email})`,
+          `Category: ${category || 'Feedback'}`,
+          description,
+          improvements && `Suggested improvements: ${improvements}`,
+        ].filter(Boolean).join('\n\n'),
+      });
+      if (!sent) throw new Error('Feedback delivery failed');
     } catch {
       logger.error(`[${requestId}] feedback delivery failed`, {
         provider: c.env.ZEPTOMAIL_TOKEN ? 'ZeptoMail' : 'SendGrid',

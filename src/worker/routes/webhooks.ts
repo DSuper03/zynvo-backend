@@ -2,7 +2,6 @@ import { Hono } from 'hono';
 import { Webhook } from 'svix';
 import type { HonoEnv } from '../types';
 import { createEmailSender } from '../lib/email';
-import { unsubscribeUrl } from '../lib/unsubscribe';
 import { welcomeEmail } from '../emails/welcome';
 
 type CreatedUser = {
@@ -45,11 +44,8 @@ router.post('/clerk', async (c) => {
       let stage = 'template';
       try {
         const firstName = data.first_name?.trim() || 'there';
-        const template = welcomeEmail(
-          firstName,
-          env.PLAY_STORE_URL || '',
-          await unsubscribeUrl(email, env)
-        );
+        // Transactional: no unsubscribe footer, and it reaches everyone who signs up.
+        const template = welcomeEmail(firstName, env.PLAY_STORE_URL || '');
         // Claim before contacting the provider: concurrent deliveries cannot both send.
         stage = 'claim';
         const claimed =
@@ -59,7 +55,6 @@ router.post('/clerk', async (c) => {
         await createEmailSender(env, db)({
           to: email,
           toName: firstName,
-          marketing: true,
           ...template,
         });
         stage = 'mark_sent';

@@ -10,11 +10,13 @@ export default async function mail(
   html: string
 ) {
   sgMail.setApiKey(Api_key);
+  // Legacy Express path. Same sender and Reply-To as the Worker (MAIL_FROM).
   const msg = {
-    to: email, // Change to your recipient
-    from: 'dsuper03@zynvo.social', // Change to your verified sender
+    to: email,
+    from: process.env.MAIL_FROM || 'Zynvo <team@zynvosocial.com>',
+    replyTo: process.env.MAIL_REPLY_TO || 'team@zynvosocial.com',
     subject: subject,
-    text: `Zynvo it.`,
+    text: html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(),
     html: html,
   };
 
