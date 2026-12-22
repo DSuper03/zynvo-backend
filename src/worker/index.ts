@@ -1,3 +1,4 @@
+import { deliverStreamMail } from './stream-mail';
 import webhooksRouter from './routes/webhooks';
 /**
  * Cloudflare Worker entry point — fully isolated from the Express app.
@@ -204,6 +205,7 @@ export default {
       return;
     }
     if (event.cron === '* * * * *') {
+      ctx.waitUntil(deliverStreamMail(env).catch(() => logger.warn('Livestream email job failed')));
       ctx.waitUntil(
         countedJob('kolkata-lunch', env, () => deliverKolkataLunchAlerts(env)).catch(() =>
           logger.warn('Kolkata lunchtime queue failed'),
