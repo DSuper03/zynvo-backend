@@ -263,7 +263,38 @@ model speakers {
   event      event   @relation(fields: [eventId], references: [id], onDelete: Cascade)
 }
 
+model EventLivestream {
+  eventId String
+  slot String @default("main")
+  event event @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  title String
+  videoId String
+  startsAt DateTime @db.Timestamptz(3)
+  restricted Boolean
+  notify Boolean
+  reminderMinutes Int @default(60)
+  cancelled Boolean @default(false)
+  revision Int @default(1)
+  deliveries StreamDelivery[]
+  @@id([eventId, slot])
+  @@index([startsAt])
+}
+
+model StreamDelivery {
+  eventId String
+  slot String
+  stream EventLivestream @relation(fields: [eventId, slot], references: [eventId, slot], onDelete: Cascade)
+  userId String
+  revision Int
+  kind String
+  claimedAt DateTime @db.Timestamptz(3)
+  appSent Boolean @default(false)
+  sent Boolean @default(false)
+  @@id([eventId, slot, userId, revision, kind])
+}
+
 model event {
+  livestreams EventLivestream[]
   chatEnabled Boolean @default(true)
   chatMessages EventChatMessage[]
   coHosts EventCoHost[]

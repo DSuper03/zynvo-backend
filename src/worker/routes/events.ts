@@ -193,6 +193,33 @@ router.get('/all', async (c) => {
 
 // ── GET /event/:id ────────────────────────────────────────────
 
+const streamSchema = z.object({
+  title: z.string().trim().min(1).max(100).regex(/^[^\r\n]+$/),
+  videoId: z.string().regex(/^[a-zA-Z0-9_-]{11}$/),
+  startsAt: z.string().datetime().transform(value => new Date(value)),
+  restricted: z.boolean(), notify: z.boolean(), reminderMinutes: z.union([z.literal(0), z.literal(60), z.literal(120)]).default(60),
+});
+
+router.get('/event/:id/livestream', async c => {
+  c.header('Cache-Control', 'private, no-store');
+  const eventId = c.req.param('id');
+  const db = c.get('prisma');
+  if (!(await canViewEventDetails(c, eventId))) return c.json({stream:null},404);
+  const stream = await db.eventLivestream.findUnique({
+    where: {eventId_slot:{eventId,slot:'main'}},
+    include:{event:{select:{createdById:true,applicationStatus:true}}},
+  });
+  if (!stream || stream.cancelled || stream.event.applicationStatus === 'cancelled') return c.json({stream:null});
+  const uid = await optionalUserId(c);
+  const manager = uid && (stream.event.createdById === uid || (await managesEventClub(db,eventId,uid)).allowed);
+  const allowed = manager || !stream.restricted || (uid && await db.userEvents.findFirst({
+    where:{userId:uid,eventId,approvalStatus:'approved',paymentStatus:'CONFIRMED'},select:{userId:true}
+  }));
+  const {title,startsAt,restricted,videoId,notify,reminderMinutes} = stream;
+  return c.json({stream:{title,startsAt,restricted,videoId:manager || (allowed && startsAt.getTime() <= Date.now()) ? videoId : null, locked:!allowed,
+    ...(manager ? {notify,reminderMinutes} : {})}});
+});
+
 router.get('/event/:id', async (c) => {
   const requestId = generateRequestId();
   const eventId = c.req.param('id');
@@ -285,6 +312,8 @@ router.post('/event', authMiddleware, clubHeadAuthMiddleware, async (c) => {
   let body: any;
   try { body = await c.req.json(); } catch { return jsonError(c, requestId, 'Invalid JSON payload', 400); }
 
+  const stream = streamSchema.nullish().safeParse(body?.livestream);
+  if (!stream.success) return jsonError(c, requestId, 'Invalid livestream', 400);
   const parsedData = EventSchema.safeParse(body);
   if (!parsedData.success) return jsonError(c, requestId, 'incorrect format', 400);
 
@@ -339,6 +368,7 @@ router.post('/event', authMiddleware, clubHeadAuthMiddleware, async (c) => {
           })),
         } : undefined,
         link1: parsedData.data.link1 ?? null, link2: parsedData.data.link2 ?? null, link3: parsedData.data.link3 ?? null,
+        livestreams: stream.data ? {create:stream.data} : undefined,
         whatsappLink: parsedData.data.whatsappLink || '',
         isPaid: parsedData.data.isPaidEvent ?? parsedData.data.isPaid ?? false,
         qrCodeUrl: parsedData.data.paymentQRCode || parsedData.data.qrCodeUrl || null,
@@ -1703,6 +1733,20 @@ router.put('/event/:eventId', authMiddleware, specificClubHeadAuthMiddleware, as
     return jsonError(c, requestId, 'coreTeamOnly must be a boolean', 400);
   }
   const updateData: Record<string, any> = {};
+  if ('livestream' in body) {
+    const parsed = streamSchema.nullable().safeParse(body.livestream);
+    if (!parsed.success) return jsonError(c,requestId,'Invalid livestream',400);
+    const data = parsed.data;
+    const where = {eventId_slot:{eventId,slot:'main'}};
+    const old = await c.get('prisma').eventLivestream.findUnique({where});
+    if (!data && old && !old.cancelled) {
+      updateData.livestreams = {update:{where,data:{cancelled:true,revision:{increment:1}}}};
+    } else if (data && (!old || old.cancelled || old.videoId !== data.videoId ||
+      old.title !== data.title || +old.startsAt !== +data.startsAt || old.restricted !== data.restricted ||
+      old.notify !== data.notify || old.reminderMinutes !== data.reminderMinutes)) {
+      updateData.livestreams = {upsert:{where,create:data,update:{...data,cancelled:false,revision:{increment:1}}}};
+    }
+  }
   for (const field of UPDATABLE_EVENT_FIELDS) {
     if (field in body) updateData[field] = body[field];
   }
