@@ -1495,6 +1495,18 @@ router.get('/user-details', async (c) => {
 
 const annIdFrom = (c: any): string => String(c.req.query('annId') || c.req.query('id') || '');
 
+/**
+ * Reads an announcement's title and text. The app sends Title/Description; the
+ * website sends title/description (and its deadline prompt sends content).
+ */
+export const announcementFields = (body: any): { title: string; description: string } => {
+  const text = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
+  return {
+    title: text(body?.Title) || text(body?.title),
+    description: text(body?.Description) || text(body?.description) || text(body?.content),
+  };
+};
+
 router.get('/getAnn/:eventId', authMiddleware, async (c) => {
   const requestId = generateRequestId();
   const eventId = c.req.param('eventId');
@@ -1512,7 +1524,8 @@ router.get('/getAnn/:eventId', authMiddleware, async (c) => {
 router.post('/announcement/:eventId', authMiddleware, specificClubHeadAuthMiddleware, async (c) => {
   const requestId = generateRequestId();
   const eventId = c.req.param('eventId');
-  const { Title, Description } = await readJson(c);
+  const { title: Title, description: Description } = announcementFields(await readJson(c));
+  if (!Title || !Description) return c.json({ msg: 'title and description are required' }, 400);
   const prisma = c.get('prisma');
   try {
     const data = await prisma.eventAnnouncement.create({ data: { Title, Description, eventId } });
@@ -1541,14 +1554,14 @@ router.put('/announcement/:eventId', authMiddleware, specificClubHeadAuthMiddlew
   const eventId = c.req.param('eventId');
   const annId = annIdFrom(c);
   if (!annId) return c.json({ msg: 'announcement id (annId) required in query' }, 400);
-  const { Title, Description } = await readJson(c);
+  const { title: Title, description: Description } = announcementFields(await readJson(c));
   const prisma = c.get('prisma');
   try {
     const ann = await prisma.eventAnnouncement.findUnique({ where: { id: annId } });
     if (!ann || ann.eventId !== eventId) return c.json({ msg: 'announcement not found for this event' }, 404);
     const data = await prisma.eventAnnouncement.update({
       where: { id: annId },
-      data: { Title: Title ?? ann.Title, Description: Description ?? ann.Description },
+      data: { Title: Title || ann.Title, Description: Description || ann.Description },
     });
     return c.json({ msg: 'announcement updated', data }, 200);
   } catch (err: any) {
