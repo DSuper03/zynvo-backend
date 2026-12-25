@@ -1,4 +1,4 @@
-﻿import { createPrismaClient } from './db';
+import { createPrismaClient } from './db';
 import { isFcmConfigured, sendToDeviceTokens } from './fcm';
 import { lunchWindow } from './kolkata-areas';
 import { kolkataTelegram } from './kolkata-curation';
@@ -6,6 +6,7 @@ import { kolkataBotToken, kolkataReviewChat } from './kolkata-bot';
 import { readKccEvent } from './kolkata-source';
 import { logger } from './logger';
 import type { CFEnv } from './types';
+import { KOLKATA_LUNCH_IDLE_KEY } from './cron-sleep';
 
 export async function deliverKolkataLunchAlerts(env: CFEnv, now = new Date()) {
   const window = lunchWindow(now);
@@ -15,6 +16,10 @@ export async function deliverKolkataLunchAlerts(env: CFEnv, now = new Date()) {
     projectId: env.FIREBASE_PROJECT_ID, clientEmail: env.FIREBASE_CLIENT_EMAIL, privateKey: env.FIREBASE_PRIVATE_KEY,
   };
   if (!isFcmConfigured(fcm)) return;
+  // Once today's queue is empty, stop asking the database for the rest of the
+  // window. Approving a pick in Telegram clears this (routes/kolkata.ts).
+  const kv = env.ALERTS_KV ?? null;
+  if (kv && (await kv.get(KOLKATA_LUNCH_IDLE_KEY).catch(() => null)) === window.day) return;
   const prisma = createPrismaClient(env.HYPERDRIVE.connectionString);
   async function tellReviewer(text: string) {
     await kolkataTelegram(env, 'sendMessage', { chat_id: reviewChat, text }).catch(() => undefined);
@@ -24,6 +29,10 @@ export async function deliverKolkataLunchAlerts(env: CFEnv, now = new Date()) {
       where: { notifyDay: window.day, alertArea: 'all', claimedAt: null, reviewedAt: { not: null } },
       take: 1,
     });
+    if (pending.length === 0) {
+      await kv?.put(KOLKATA_LUNCH_IDLE_KEY, window.day, { expirationTtl: 3600 }).catch(() => undefined);
+      return;
+    }
     for (const event of pending) {
       const claim = await prisma.curatedKolkataEvent.updateMany({
         where: { id: event.id, claimedAt: null },

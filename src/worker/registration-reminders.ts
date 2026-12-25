@@ -4,6 +4,7 @@ import type { FcmConfig } from './fcm';
 import { logger } from './logger';
 import { sendToMany } from './utils/notification';
 import { eventTime, registrationTimingError } from './utils/eventTime';
+import { REGISTRATION_REMINDERS_SLEEP_KEY, asleep, sleepUntil } from './cron-sleep';
 
 type ReminderEvent = {
   id: string;
@@ -38,6 +39,10 @@ export function acceptsRegistrationReminders(event: ReminderEvent, now = Date.no
 
 /** Runs every minute. Tells people who tapped "Notify me" that registration opened. */
 export async function sendRegistrationOpenReminders(env: CFEnv, now = Date.now()): Promise<void> {
+  // Leave the database asleep until the next waiting event's registration opens.
+  // A new "Notify me" or an event change wakes this job (wakeEventJobsOnWrite).
+  const kv = env.ALERTS_KV ?? null;
+  if (await asleep(kv, REGISTRATION_REMINDERS_SLEEP_KEY, now)) return;
   const prisma = createPrismaClient(env.HYPERDRIVE.connectionString);
   try {
     // Filter through the relation in SQL, without a separate list of waiting IDs.
@@ -54,9 +59,15 @@ export async function sendRegistrationOpenReminders(env: CFEnv, now = Date.now()
       privateKey: env.FIREBASE_PRIVATE_KEY,
     };
 
+    let nextOpen = Infinity;
+    let retry = false;
     for (const event of events) {
       const action = reminderAction(event, now);
-      if (action === 'wait') continue;
+      if (action === 'wait') {
+        const opens = eventTime(event.applicationStartDate, 'start');
+        if (opens !== null && opens > now) nextOpen = Math.min(nextOpen, opens);
+        continue;
+      }
       try {
         // Claim the rows first so an overlapping run cannot notify twice.
         const stamp = new Date(now);
@@ -90,9 +101,12 @@ export async function sendRegistrationOpenReminders(env: CFEnv, now = Date.now()
         });
         logger.info('Registration open reminders sent', { eventId: event.id, recipients: claimedIds.length });
       } catch (error: any) {
+        retry = true;
         logger.error('Registration open reminder failed', { error: error.message, eventId: event.id });
       }
     }
+    if (retry) await kv?.delete(REGISTRATION_REMINDERS_SLEEP_KEY).catch(() => undefined);
+    else await sleepUntil(kv, REGISTRATION_REMINDERS_SLEEP_KEY, now, Number.isFinite(nextOpen) ? nextOpen : null);
   } finally {
     await prisma.$disconnect().catch(() => {});
   }
