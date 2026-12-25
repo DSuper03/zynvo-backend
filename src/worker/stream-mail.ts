@@ -1,12 +1,35 @@
-﻿import { createNotification } from './utils/notification';
+import { createNotification } from './utils/notification';
 import { createPrismaClient } from './db';
 import { createEmailSender } from './lib/email';
 import type { CFEnv } from './types';
+import { STREAM_MAIL_SLEEP_KEY, asleep, sleepUntil } from './cron-sleep';
 
 type Job = { appSent:boolean; eventId:string; slot:string; userId:string; revision:number; kind:string;
   title:string; startsAt:Date; email:string; name:string; eventName:string };
 
-export async function deliverStreamMail(env:CFEnv) {
+/**
+ * The next moment a livestream needs mail: a reminder or start time, or a
+ * claimed delivery that becomes retryable. Null when nothing is coming up.
+ */
+async function nextStreamMailDue(db:any): Promise<number|null> {
+  const [row] = await db.$queryRaw<{ next: Date|null }[]>`
+    SELECT min(t) AS next FROM (
+      SELECT s."startsAt" - s."reminderMinutes"*interval '1 minute' AS t FROM "EventLivestream" s
+        WHERE s."notify" AND NOT s.cancelled AND s."reminderMinutes" > 0
+      UNION ALL
+      SELECT s."startsAt" FROM "EventLivestream" s WHERE s."notify" AND NOT s.cancelled
+      UNION ALL
+      SELECT d."claimedAt" + interval '5 minutes' FROM "StreamDelivery" d
+        JOIN "EventLivestream" s USING ("eventId",slot)
+        WHERE NOT d.sent AND s."startsAt" > now()-interval '30 minutes'
+    ) due WHERE t > now()`;
+  return row?.next ? new Date(row.next).getTime() : null;
+}
+
+export async function deliverStreamMail(env:CFEnv, now = Date.now()) {
+  // Leave the database asleep until a reminder, a start or new work is due.
+  const kv = env.ALERTS_KV ?? null;
+  if (await asleep(kv, STREAM_MAIL_SLEEP_KEY, now)) return;
 
   const db = createPrismaClient(env.HYPERDRIVE.connectionString);
   try {
@@ -41,6 +64,9 @@ export async function deliverStreamMail(env:CFEnv) {
       SELECT c.*,s.title,s."startsAt",u.email,u.name,e."EventName" AS "eventName"
       FROM claimed c JOIN "EventLivestream" s USING ("eventId",slot)
       JOIN "User" u ON u.id=c."userId" JOIN "event" e ON e.id=c."eventId"`;
+    // Work found: look again next minute. Nothing found: sleep until the next due time.
+    if (jobs.length === 0) await sleepUntil(kv, STREAM_MAIL_SLEEP_KEY, now, await nextStreamMailDue(db));
+    else await kv?.delete(STREAM_MAIL_SLEEP_KEY).catch(() => undefined);
     for (let i=0;i<jobs.length;i+=5) {
       await Promise.all(jobs.slice(i,i+5).map(async job=>{
         const {eventId,slot,userId,revision,kind}=job;

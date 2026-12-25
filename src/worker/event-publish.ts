@@ -3,6 +3,7 @@ import { createPrismaClient } from './db';
 import type { CFEnv } from './types';
 import type { FcmConfig } from './fcm';
 import { logger } from './logger';
+import { nextHourStart, wakeEventJobs } from './cron-sleep';
 import { eventTime } from './utils/eventTime';
 import { notifyCoreTeamOfEvent, notifyUsersOfPublicEvent } from './utils/event-notifications';
 
@@ -80,10 +81,10 @@ export async function publishEvent(prisma: any, fcm: FcmConfig, eventId: string)
 // The every-minute check skips the database until the next scheduled go-live
 // time, which it keeps in KV. Anything that sets publishAt calls
 // wakeScheduledPublishing() so the next run looks again. The wait is capped,
-// so a lost wake-up (KV is eventually consistent) delays a publish by at most
-// PUBLISH_IDLE_MAX_MS.
+// at the next top of the hour, so a lost wake-up (KV is eventually consistent)
+// delays a publish by at most an hour.
 export const NEXT_PUBLISH_KEY = 'event-publish:next-at';
-const PUBLISH_IDLE_MAX_MS = 30 * 60_000;
+const PUBLISH_IDLE_MAX_MS = 60 * 60_000;
 
 export async function wakeScheduledPublishing(kv: KVNamespace | null | undefined): Promise<void> {
   await kv?.delete(NEXT_PUBLISH_KEY).catch(() => undefined);
@@ -117,12 +118,16 @@ export async function publishDueEvents(prisma: any, kv: KVNamespace | null, fcm:
   const due = scheduled.filter((event) => new Date(event.publishAt) <= now).slice(0, 25);
   if (due.length === 0) {
     const next = scheduled[0] ? new Date(scheduled[0].publishAt).getTime() : Infinity;
-    const until = Math.min(next, now.getTime() + PUBLISH_IDLE_MAX_MS);
+    // Never past the next top of the hour, when the hourly cron wakes the
+    // database anyway, so an idle database is not woken a second time.
+    const until = Math.min(next, nextHourStart(now.getTime()));
     await kv?.put(NEXT_PUBLISH_KEY, String(until), { expirationTtl: Math.ceil(PUBLISH_IDLE_MAX_MS / 1000) + 60 })
       .catch(() => undefined);
     return;
   }
   await invalidateDirectory(kv);
+  // Newly live events can owe "livestream scheduled" mail to their attendees.
+  await wakeEventJobs(kv);
   for (const { id } of due) {
     try {
       if (await publishEvent(prisma, fcm, id)) logger.info('Scheduled event published', { eventId: id });

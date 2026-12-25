@@ -1,4 +1,4 @@
-﻿import { Hono } from 'hono';
+import { Hono } from 'hono';
 import { html } from 'hono/html';
 import type { CFEnv, HonoEnv } from '../types';
 import { authMiddleware } from '../middleware/auth';
@@ -7,6 +7,7 @@ import { kolkataReviewButtons, kolkataTelegram } from '../kolkata-curation';
 import { isKolkataArea, kolkataAreas, lunchWindow } from '../kolkata-areas';
 import { readKccEvent } from '../kolkata-source';
 import { isKolkataReviewer, kolkataBotToken, kolkataReviewChat, kolkataWebhookSecret } from '../kolkata-bot';
+import { KOLKATA_LUNCH_IDLE_KEY } from '../cron-sleep';
 
 const router = new Hono<HonoEnv>();
 const eventFields = {
@@ -114,6 +115,7 @@ router.post('/telegram', async (c) => {
       data: { reviewedAt: now, notifyDay, alertArea: notifyDay ? area : null },
     });
     if (!result.count) return answer('Already reviewed.');
+    if (notifyDay) await c.env.ALERTS_KV?.delete(KOLKATA_LUNCH_IDLE_KEY).catch(() => undefined);
   } catch (error) {
     if (notifyDay && typeof error === 'object' && error && 'code' in error && error.code === 'P2002') {
       return answer('An alert is already queued for all users on this date.');

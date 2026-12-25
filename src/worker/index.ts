@@ -21,6 +21,7 @@ import { remindOrganizersOfPendingApprovals } from './pending-registrations';
 import kolkataRouter from './routes/kolkata';
 import { scanKolkataEvents } from './kolkata-curation';
 import { deliverKolkataLunchAlerts } from './kolkata-lunch';
+import { wakeEventJobsOnWrite } from './cron-sleep';
 import { announceLiveAppUpdate } from './app-update';
 import { runCampusDrop } from './campus-drop/run';
 import { backfillAllUsersTopic } from './push-topic-backfill';
@@ -80,6 +81,10 @@ app.use('*', invalidateReadCache);
 
 // ── Prisma client (one per request, disconnected after work) ──
 app.use('*', prismaMiddleware);
+
+// ── Wake the sleeping event cron jobs after event/admin writes ─
+app.use('/api/v1/events/*', wakeEventJobsOnWrite);
+app.use('/api/v2/admin/*', wakeEventJobsOnWrite);
 
 // ── Health check ──────────────────────────────────────────────
 app.get('/health', (c) => c.json({ msg: 'good health', runtime: 'cloudflare-workers' }));

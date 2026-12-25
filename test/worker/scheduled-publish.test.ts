@@ -36,10 +36,10 @@ it('remembers the next go-live time when nothing is due', async () => {
   expect(kv.store.get(NEXT_PUBLISH_KEY)).toBe(String(Date.parse('2026-12-13T10:07:00Z')));
 });
 
-it('caps the idle wait at 30 minutes, even with nothing scheduled', async () => {
+it('caps the idle wait at the next top of the hour, even with nothing scheduled', async () => {
   const kv = fakeKv();
-  await publishDueEvents(fakeDb([]), kv as any, fcm, now);
-  expect(kv.store.get(NEXT_PUBLISH_KEY)).toBe(String(now.getTime() + 30 * 60_000));
+  await publishDueEvents(fakeDb([]), kv as any, fcm, new Date('2026-12-13T10:20:00Z'));
+  expect(kv.store.get(NEXT_PUBLISH_KEY)).toBe(String(Date.parse('2026-12-13T11:00:00Z')));
 });
 
 it('publishes due events and does not mark the queue idle', async () => {
