@@ -47,6 +47,9 @@ export type CFEnv = {
   TELEGRAM_CHAT_ID?: string;
   /** Alert dedup + 48h alert history for the digest (wrangler.toml [[kv_namespaces]]). */
   ALERTS_KV?: KVNamespace;
+  /** Neon AI Gateway, for smart search and recommendations. Unset = keyword and typo search only. */
+  NEON_AI_GATEWAY_BASE_URL?: string;
+  NEON_AI_GATEWAY_TOKEN?: string;
   /** Workers AI (wrangler.toml [ai]); moderates content and summarises alerts no rule explains. */
   AI?: Ai;
   /** Production Expo Updates feed. Defaults match the published Zynvo app. */

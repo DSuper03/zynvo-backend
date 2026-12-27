@@ -19,6 +19,8 @@ import { raiseAlert } from './alerts';
 import { sendDailyDigest } from './digest';
 import { remindOrganizersOfPendingApprovals } from './pending-registrations';
 import kolkataRouter from './routes/kolkata';
+import recommendationsRouter from './routes/recommendations';
+import { indexForSearch } from './search';
 import { scanKolkataEvents } from './kolkata-curation';
 import { deliverKolkataLunchAlerts } from './kolkata-lunch';
 import { wakeEventJobsOnWrite } from './cron-sleep';
@@ -111,6 +113,7 @@ app.route('/api/v1/notifications', notificationsRouter);
 app.route('/api/v1/contact', contactRouter);
 app.route('/api/v1/reports', reportsRouter);
 app.route('/api/v1/drops', dropsRouter);
+app.route('/api/v1/recommendations', recommendationsRouter);
 app.route('/api/v1/kolkata-events', kolkataRouter);
 app.route('/api/v1/users', waveRouter);    // wave: POST /api/v1/users/:userId
 
@@ -259,6 +262,11 @@ export default {
       ctx.waitUntil(
         countedJob('kolkata-scan', env, () => scanKolkataEvents(env)).catch(() =>
           logger.warn('Kolkata calendar scan failed'),
+        ),
+      );
+      ctx.waitUntil(
+        countedJob('search-index', env, () => indexForSearch(env)).catch((err: any) =>
+          logger.error('Search indexing failed', { error: String(err?.message ?? err) }),
         ),
       );
     }
