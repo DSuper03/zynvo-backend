@@ -76,7 +76,7 @@ export async function deliverStreamMail(env:CFEnv, now = Date.now()) {
         const when=job.startsAt.toLocaleString('en-IN',{timeZone:'Asia/Kolkata',dateStyle:'medium',timeStyle:'short'})+' IST';
         const subject=label+' - '+job.title;
         const details=job.eventName+' | '+when;
-        const escape=(s:string)=>s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+        const escape=(s:string)=>s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
         try {
           const where = {eventId_slot_userId_revision_kind:{eventId,slot,userId,revision,kind}};
           if (!job.appSent) {

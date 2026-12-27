@@ -22,6 +22,7 @@ import { announceNewEvent, announceSelect, isScheduled, parsePublishAt, publishE
 import { createEmailSender } from '../lib/email';
 import { unsubscribeUrl } from '../lib/unsubscribe';
 import { eventRegistrationEmail } from '../emails/eventRegistration';
+import { inRankOrder, relatedEventIds } from '../search';
 import { emptyReferralCounts, publicReferralLeaderboard, recordEventReferral, referralCounts, referralLeaderboard } from '../event-referrals';
 
 const router = new Hono<HonoEnv>();
@@ -113,7 +114,7 @@ const EventSchema = z.object({
   })).max(10).optional(),
 });
 
-const eventSelectBase = {
+export const eventSelectBase = {
   id: true, EventName: true, description: true, tagline: true, EventMode: true,
   EventType: true, EventUrl: true, Venue: true, TeamSize: true, clubName: true,
   clubId: true, prizes: true, startDate: true, endDate: true, applicationStatus: true,
@@ -527,7 +528,7 @@ router.delete('/unregister/:id', authMiddleware, async (c) => {
 // ═══════════════════════════════════════════════════════════════
 
 // Surface payment amount under friendlier keys for responses.
-const mapEventFees = <T extends { Fees?: string | null }>(event: T) => ({
+export const mapEventFees = <T extends { Fees?: string | null }>(event: T) => ({
   ...event,
   paymentAmount: event.Fees,
   fees: event.Fees,
@@ -978,10 +979,29 @@ router.get('/search', async (c) => {
 
   const prisma = c.get('prisma');
   try {
-    const [events, total] = await Promise.all([
+    const [keywordEvents, keywordTotal] = await Promise.all([
       prisma.event.findMany({ where, take: limit, skip, orderBy: { createdAt: 'desc' }, select: eventSelectBase }),
       prisma.event.count({ where }),
     ]);
+    let events = keywordEvents;
+    let total = keywordTotal;
+
+    // Close spellings and related events follow the exact matches, under the
+    // same filters (andFilters[0] is the keyword filter whenever term is set).
+    const ids = term ? await relatedEventIds(c.env, prisma, term) : [];
+    if (ids.length) {
+      // Exact matches are removed by id: a SQL NOT over nullable columns would
+      // also drop events that have no tagline.
+      const [candidates, exact] = await Promise.all([
+        prisma.event.findMany({ where: { AND: [...andFilters.slice(1), { id: { in: ids } }] }, select: eventSelectBase }),
+        prisma.event.findMany({ where: { AND: [...andFilters, { id: { in: ids } }] }, select: { id: true } }),
+      ]);
+      const seen = new Set(exact.map((event) => event.id));
+      const related = inRankOrder(candidates.filter((event) => !seen.has(event.id)), ids);
+      total += related.length;
+      const from = Math.max(0, skip - keywordTotal);
+      events = [...events, ...related.slice(from, from + limit - events.length)];
+    }
     return c.json({
       msg: 'search completed', response: events.map(mapEventFees),
       total, page, totalPages: Math.ceil(total / limit),

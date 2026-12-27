@@ -958,3 +958,15 @@ model EmailUnsubscribe {
   email     String   @id
   createdAt DateTime @default(now())
 }
+
+// One vector per published event or club, used by search and recommendations.
+// Written with raw SQL (src/worker/search.ts); Prisma cannot read vector columns.
+model SearchEmbedding {
+  kind      String
+  refId     String
+  hash      String
+  embedding Unsupported("vector(1024)")
+  updatedAt DateTime                    @default(now())
+
+  @@id([kind, refId])
+}
