@@ -312,6 +312,7 @@ model event {
   autoApproveSameCollege Boolean @default(false)
   coreTeamOnly         Boolean              @default(false)
   EventMode            String              @default("Hybrid")
+  templateDetails      Json?
   EventType            String              @default("general")
   EventUrl             String?             @default("")
   TeamSize             Int                 @default(1)
