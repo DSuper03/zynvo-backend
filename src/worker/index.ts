@@ -49,6 +49,7 @@ import reportsRouter from './routes/reports';
 import opsRouter from './routes/ops';
 import dropsRouter from './routes/drops';
 import unsubscribeRouter from './routes/unsubscribe';
+import collegeIdRouter from './routes/collegeId';
 
 const app = new Hono<HonoEnv>();
 
@@ -97,6 +98,7 @@ app.get('/health', (c) => c.json({ msg: 'good health', runtime: 'cloudflare-work
 app.route('/webhooks', webhooksRouter);
 app.route('/api/v1/user', authRouter);
 app.route('/api/v1/user', userRouter);
+app.route('/api/v1/user', collegeIdRouter);
 
 // V2 auth alias
 app.route('/api/v2/user/auth', authRouter);

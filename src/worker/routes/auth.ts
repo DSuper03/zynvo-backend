@@ -211,7 +211,9 @@ const loginHandler: Handler<HonoEnv> = async (c) => {
           if (user.clerkId !== verifiedClerkId) updateData.clerkId = verifiedClerkId;
           // A verified Clerk session proves this email; older rows stayed false.
           if (session && !user.isVerified) updateData.isVerified = true;
-          if (collegeName && !isPlaceholderCollege(collegeName)) updateData.collegeName = cleanCollegeName(collegeName);
+          // Signing in may set a first college, but not replace one while ID checks are on.
+          const collegeLocked = c.env.COLLEGE_ID_CHECK === 'true' && !isPlaceholderCollege(user.collegeName);
+          if (collegeName && !collegeLocked && !isPlaceholderCollege(collegeName)) updateData.collegeName = cleanCollegeName(collegeName);
           if (name && name !== user.name) updateData.name = name;
           const pfp = avatarUrl || imgUrl;
           if (pfp && pfp !== user.profileAvatar) updateData.profileAvatar = pfp;
