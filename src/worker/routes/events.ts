@@ -89,7 +89,13 @@ async function notifyOrganisersOfRegistration(
   }
 }
 
+export const templateDetailsSchema = z.record(
+  z.string().regex(/^[A-Z][A-Za-z &/-]{0,49}$/),
+  z.string().trim().max(300)
+).refine(details => Object.keys(details).length <= 8);
+
 const EventSchema = z.object({
+  templateDetails: templateDetailsSchema.optional(),
   eventName: z.string(), description: z.string().optional(), whatsappLink: z.string().optional(),
   form: z.string().optional(), link1: z.string().optional(), link2: z.string().optional(),
   link3: z.string().optional(), fees: z.string().optional(), paymentAmount: z.union([z.string(), z.number()]).optional(),
@@ -116,7 +122,7 @@ const EventSchema = z.object({
 
 export const eventSelectBase = {
   id: true, EventName: true, description: true, tagline: true, EventMode: true,
-  EventType: true, EventUrl: true, Venue: true, TeamSize: true, clubName: true,
+  EventType: true, templateDetails: true, EventUrl: true, Venue: true, TeamSize: true, clubName: true,
   clubId: true, prizes: true, startDate: true, endDate: true, applicationStatus: true,
   applicationStartDate: true, applicationEndDate: true, university: true,
   collegeStudentsOnly: true, contactEmail: true, contactPhone: true,
@@ -344,6 +350,7 @@ router.post('/event', authMiddleware, clubHeadAuthMiddleware, async (c) => {
       data: {
         EventName: parsedData.data.eventName, description: parsedData.data.description || '',
         tagline: parsedData.data.tagline || '', EventMode: body.eventMode, EventType: body.eventType,
+        templateDetails: parsedData.data.templateDetails,
         EventUrl: body.eventWebsite || '', Venue: body.venue,
         TeamSize: parseInt(String(body.maxTeamSize), 10),
         clubName, clubId, prizes: body.prizes || '',
@@ -791,6 +798,7 @@ router.post('/event/:id/clone', authMiddleware, async (c) => {
       data: {
         EventName: name, createdById: c.get('userId'), clubId: source.clubId, clubName: source.clubName,
         description: source.description, tagline: source.tagline, EventMode: source.EventMode, EventType: source.EventType,
+        templateDetails: (source.templateDetails ?? undefined) as Prisma.InputJsonValue | undefined,
         Venue: source.Venue, TeamSize: source.TeamSize, posterUrl: source.posterUrl, eventHeaderImage: source.eventHeaderImage,
         prizes: source.prizes, university: source.university, contactEmail: source.contactEmail, contactPhone: source.contactPhone,
         collegeStudentsOnly: source.collegeStudentsOnly, coreTeamOnly: source.coreTeamOnly,
@@ -1766,6 +1774,11 @@ router.put('/event/:eventId', authMiddleware, specificClubHeadAuthMiddleware, as
     return jsonError(c, requestId, 'coreTeamOnly must be a boolean', 400);
   }
   const updateData: Record<string, any> = {};
+  if ('templateDetails' in body) {
+    const parsed = templateDetailsSchema.safeParse(body.templateDetails);
+    if (!parsed.success) return jsonError(c,requestId,'Invalid event template details',400);
+    updateData.templateDetails = parsed.data;
+  }
   if ('livestream' in body) {
     const parsed = streamSchema.nullable().safeParse(body.livestream);
     if (!parsed.success) return jsonError(c,requestId,'Invalid livestream',400);
