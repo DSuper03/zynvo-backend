@@ -196,6 +196,7 @@ export function createFakePrisma() {
         rows.some((r) => r.status === 'PENDING' && r.clubId === c.clubId && r.email === c.email)],
     ),
     userClubMembership: new Model(() => ({ joinedAt: new Date() })),
+    collegeIdCheck: new Model(() => ({ createdAt: new Date() })),
     notification: new Model(() => ({ read: false, createdAt: new Date() })),
     deviceToken: new Model(),
     // `attendees` is a relation the fake does not resolve; default it to none.

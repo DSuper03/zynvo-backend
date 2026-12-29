@@ -50,6 +50,8 @@ export type CFEnv = {
   /** Neon AI Gateway, for smart search and recommendations. Unset = keyword and typo search only. */
   NEON_AI_GATEWAY_BASE_URL?: string;
   NEON_AI_GATEWAY_TOKEN?: string;
+  /** 'true' once web and app can upload ID cards: changing a college then needs one. */
+  COLLEGE_ID_CHECK?: string;
   /** Workers AI (wrangler.toml [ai]); moderates content and summarises alerts no rule explains. */
   AI?: Ai;
   /** Production Expo Updates feed. Defaults match the published Zynvo app. */
