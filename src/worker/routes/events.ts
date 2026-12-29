@@ -122,7 +122,7 @@ const EventSchema = z.object({
 
 export const eventSelectBase = {
   id: true, EventName: true, description: true, tagline: true, EventMode: true,
-  EventType: true, templateDetails: true, EventUrl: true, Venue: true, TeamSize: true, clubName: true,
+  EventType: true, EventUrl: true, Venue: true, TeamSize: true, clubName: true,
   clubId: true, prizes: true, startDate: true, endDate: true, applicationStatus: true,
   applicationStartDate: true, applicationEndDate: true, university: true,
   collegeStudentsOnly: true, contactEmail: true, contactPhone: true,
@@ -232,7 +232,7 @@ router.get('/event/:id', async (c) => {
   const eventId = c.req.param('id');
   const prisma = c.get('prisma');
   try {
-    const response = await prisma.event.findUnique({ where: { id: eventId }, select: { ...eventSelectBase, chatEnabled: true, createdById: true } });
+    const response = await prisma.event.findUnique({ where: { id: eventId }, select: { ...eventSelectBase, templateDetails: true, chatEnabled: true, createdById: true } });
     if (!response) return jsonError(c, requestId, 'no such event', 404);
     if (response.applicationStatus === 'draft' || isScheduled(response)) {
       // Only the people running a draft or scheduled event can see it before it goes live.
