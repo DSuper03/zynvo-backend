@@ -8,6 +8,7 @@ datasource db {
 }
 
 model User {
+  collegeIdChecks CollegeIdCheck[]
   chatMessages EventChatMessage[]
   clubFollows ClubFollow[]
   registrationReminders EventRegistrationReminder[]
@@ -969,4 +970,18 @@ model SearchEmbedding {
   updatedAt DateTime                    @default(now())
 
   @@id([kind, refId])
+}
+
+/// One ID card upload. Used for the daily and monthly limits; the image and
+/// the text read from it are never stored.
+model CollegeIdCheck {
+  id          String   @id @default(cuid())
+  userId      String
+  collegeName String
+  status      String
+  createdAt   DateTime @default(now())
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([createdAt])
 }

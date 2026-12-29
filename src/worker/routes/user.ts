@@ -267,8 +267,21 @@ router.put('/updateCollegeName', authMiddleware, async (c) => {
   const parsed = updateCollegeSchema.safeParse(body);
   if (!parsed.success) return jsonError(c, requestId, parsed.error.errors[0]?.message ?? 'Invalid', 400);
   const prisma = c.get('prisma');
+  const collegeName = cleanCollegeName(parsed.data.collegeName);
+  if (c.env.COLLEGE_ID_CHECK === 'true') {
+    // The first choice is free. After that only spelling case and punctuation
+    // may change here; a different college needs POST /verifyCollegeId.
+    const current = await prisma.user.findUnique({ where: { id: userId }, select: { collegeName: true } });
+    if (current && !isPlaceholderCollege(current.collegeName) && collegeKey(current.collegeName) !== collegeKey(collegeName)) {
+      return c.json({
+        msg: 'To change your college, upload your college ID card. Update the app or use the website if you do not see that option.',
+        code: 'COLLEGE_ID_REQUIRED',
+        requestId,
+      }, 403);
+    }
+  }
   const updated = await prisma.user.update({
-    where: { id: userId }, data: { collegeName: cleanCollegeName(parsed.data.collegeName) },
+    where: { id: userId }, data: { collegeName },
     select: { id: true, collegeName: true },
   });
   return c.json({ msg: 'College name updated successfully', user: updated }, 200);
