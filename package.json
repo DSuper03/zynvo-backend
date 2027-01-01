@@ -4,9 +4,7 @@
   "main": "index.js",
   "scripts": {
     "test": "vitest run",
-    "start": "node --max-old-space-size=1024 dist/index.js",
-    "deploy": "node --max-old-space-size=1024 dist/index.js",
-    "dev": "tsx watch src/index.ts",
+    "dev": "wrangler dev",
     "build": "prisma generate && tsc -p tsconfig.json",
     "db": "npx prisma generate",
     "format": "prettier --write .",
