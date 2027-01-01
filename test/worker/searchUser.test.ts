@@ -14,7 +14,7 @@ beforeEach(async () => {
   app = new Hono<HonoEnv>();
   app.use('*', async (c, next) => { c.set('prisma', db as any); await next(); });
   app.route('/api/v1/user', userRouter);
-  await db.user.create({ data: { email: 'priya@college.edu', name: 'Priya Sharma', password: '' } });
+  await db.user.create({ data: { id: 'u1', isVerified: true, email: 'priya@college.edu', name: 'Priya Sharma', password: '' } });
   await db.user.create({ data: { email: 'zed@other.edu', name: 'Zed', password: '' } });
 });
 

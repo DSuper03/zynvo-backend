@@ -24,7 +24,7 @@ const get = async (path: string, userId: string) => {
 
 describe('isClubAdmin', () => {
   it('no id: non-leader gets 200 with a falsy founder (not 403)', async () => {
-    const u = await db.user.create({ data: { email: 'member@x.com', password: '' } });
+    const u = await db.user.create({ data: { isVerified: true, email: 'member@x.com', password: '' } });
     await db.clubs.create({ data: { name: 'C', founderEmail: 'head@x.com' } });
     const r = await get('/api/v1/user/isClubAdmin', u.id);
     expect(r.status).toBe(200);
@@ -32,14 +32,14 @@ describe('isClubAdmin', () => {
   });
 
   it('no id: founder still gets founder:true with club id', async () => {
-    const u = await db.user.create({ data: { email: 'head@x.com', password: '' } });
+    const u = await db.user.create({ data: { isVerified: true, email: 'head@x.com', password: '' } });
     const club = await db.clubs.create({ data: { name: 'C', founderEmail: 'head@x.com' } });
     const r = await get('/api/v1/user/isClubAdmin', u.id);
     expect(r.body).toMatchObject({ founder: 'true', role: 'founder', clubId: club.id });
   });
 
   it('per club: founder without a membership row is recognised (case-insensitive)', async () => {
-    const u = await db.user.create({ data: { email: 'Head@X.com', password: '' } });
+    const u = await db.user.create({ data: { isVerified: true, email: 'Head@X.com', password: '' } });
     const club = await db.clubs.create({ data: { name: 'C', founderEmail: 'head@x.com' } });
     const r = await get(`/api/v1/user/isClubAdmin/${club.id}`, u.id);
     expect(r.status).toBe(200);
@@ -47,8 +47,8 @@ describe('isClubAdmin', () => {
   });
 
   it('per club: core member is recognised; plain member gets 200 founder:false', async () => {
-    const core = await db.user.create({ data: { email: 'core@x.com', password: '' } });
-    const member = await db.user.create({ data: { email: 'm@x.com', password: '' } });
+    const core = await db.user.create({ data: { isVerified: true, email: 'core@x.com', password: '' } });
+    const member = await db.user.create({ data: { isVerified: true, email: 'm@x.com', password: '' } });
     const club = await db.clubs.create({ data: { name: 'C', founderEmail: 'head@x.com', coremember2: 'core@x.com' } });
     await db.userClubMembership.create({ data: { userId: member.id, clubId: club.id } });
     expect((await get(`/api/v1/user/isClubAdmin/${club.id}`, core.id)).body.founder).toBe('true');

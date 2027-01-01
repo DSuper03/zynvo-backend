@@ -43,6 +43,7 @@ describe('empty lists are 200, not 404', () => {
   });
 
   it('eventByClub: club with no events', async () => {
+    await db.user.create({ data: { id: 'u1', isVerified: true, email: 'u1@example.test' } });
     const res = await app.request('/api/v1/events/eventByClub/club-1', {
       headers: { authorization: `Bearer ${await sign({ id: 'u1', exp: Math.floor(Date.now() / 1000) + 3600 }, ENV.JWT_SECRET)}` },
     }, ENV);

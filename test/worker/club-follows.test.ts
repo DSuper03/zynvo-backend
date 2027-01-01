@@ -7,6 +7,7 @@ import { notifyClubAnnouncement, notifyUsersOfPublicEvent, notifyEventChanges } 
 const mocks = vi.hoisted(() => ({ send: vi.fn() }));
 vi.mock('../../src/worker/utils/notification', () => ({ sendToMany: mocks.send, createNotification: vi.fn() }));
 const prisma = {
+  user: { findUnique: async () => ({ email: "viewer@example.test" }) },
   clubs: { findUnique: vi.fn() },
   clubFollow: { findUnique: vi.fn(), findMany: vi.fn(), upsert: vi.fn(), deleteMany: vi.fn() },
   event: { findUnique: vi.fn() }, userEvents: { findMany: vi.fn() },

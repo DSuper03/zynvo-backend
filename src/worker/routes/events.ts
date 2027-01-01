@@ -12,6 +12,7 @@ import { withRetry } from '../utils/retry';
 import { countTags, normalizeTag, parseTags } from '../eventTags';
 import { moderateLobbyMessage } from '../lobby-moderation';
 import { logger } from '../logger';
+import { rateLimiter } from '../middleware/ratelimit';
 import { collegeKey, sameCollege, isPlaceholderCollege } from '../utils/college';
 import { createNotification, sendToMany } from '../utils/notification';
 import { notifyCheckedIn, notifyEventAnnouncement, notifyEventCancelled, notifyEventChanges, notifyFollowersOfRegistration } from '../utils/event-notifications';
@@ -455,7 +456,7 @@ router.get('/getSpeakers', async (c) => {
 
 // ── GET /attendees/:id ────────────────────────────────────────
 
-router.get('/attendees/:id', authMiddleware, adminCoreAuthMiddleware, async (c) => {
+router.get('/attendees/:id', adminCoreAuthMiddleware, async (c) => {
   const requestId = generateRequestId();
   const eventId = c.req.param('id');
   const prisma = c.get('prisma');
@@ -2157,7 +2158,7 @@ async function attendeeFilters(prisma: any, eventId: string, query: (k: string) 
   return { where: and.length ? { eventId, AND: and } : { eventId }, filtered: and.length > 0, key };
 }
 
-router.get('/participants/:eventId', authMiddleware, adminCoreAuthMiddleware, async (c) => {
+router.get('/participants/:eventId', adminCoreAuthMiddleware, async (c) => {
   const requestId = generateRequestId();
   const eventId = c.req.param('eventId');
   const prisma = c.get('prisma');
@@ -2454,9 +2455,13 @@ router.get('/friends-going', authMiddleware, async (c) => {
 // (web); a bare pass id is accepted too.
 
 const passIdFromScan = (raw: string): string => {
+  if (raw.length > 2048) return '';
   const value = raw.trim();
   const last = value.includes('/') ? value.split('?')[0].replace(/\/+$/, '').split('/').pop() ?? '' : value;
-  try { return decodeURIComponent(last); } catch { return last; }
+  try {
+    const id = decodeURIComponent(last).trim();
+    return id.length <= 256 && id.toLowerCase() !== 'none' ? id : '';
+  } catch { return ''; }
 };
 
 type CheckInResult = {
@@ -2471,7 +2476,7 @@ type CheckInResult = {
  * attendee list, and an offline scan synced later. `at` is when the scan
  * happened (offline scans); it defaults to now.
  */
-async function checkInPass(prisma: any, eventId: string, passId: string, byUserId: string, at?: Date): Promise<CheckInResult> {
+async function checkInPass(prisma: AppPrismaClient, eventId: string, passId: string, byUserId: string, at?: Date): Promise<CheckInResult> {
   const reg = await prisma.userEvents.findFirst({
     where: { eventId, uniquePassId: passId },
     select: {
@@ -2491,15 +2496,27 @@ async function checkInPass(prisma: any, eventId: string, passId: string, byUserI
   if (reg.checkedInAt) {
     return { httpStatus: 200, body: { status: 'already', msg: 'Already checked in.', checkedInAt: reg.checkedInAt, attendee: reg.user } };
   }
-  const updated = await prisma.userEvents.update({
-    where: { userId_eventId: { userId: reg.userId, eventId } },
-    data: { checkedInAt: at ?? new Date(), checkedInById: byUserId },
-    select: { checkedInAt: true },
+  // Compare and set in one statement. Only the first writer sends a notification.
+  const pass = { userId: reg.userId, eventId, uniquePassId: passId };
+  const checkedInAt = at ?? new Date();
+  const updated = await prisma.userEvents.updateMany({
+    where: {
+      ...pass, checkedInAt: null, approvalStatus: 'approved', paymentStatus: reg.paymentStatus,
+      event: { applicationStatus: { not: 'cancelled' } },
+    },
+    data: { checkedInAt, checkedInById: byUserId },
   });
-  return { httpStatus: 200, userId: reg.userId, body: { status: 'checked_in', msg: 'Checked in.', checkedInAt: updated.checkedInAt, attendee: reg.user } };
+  if (!updated.count) {
+    const current = await prisma.userEvents.findFirst({ where: pass, select: { checkedInAt: true } });
+    if (current?.checkedInAt) {
+      return { httpStatus: 200, body: { status: 'already', msg: 'Already checked in.', checkedInAt: current.checkedInAt, attendee: reg.user } };
+    }
+    return { httpStatus: 409, body: { status: 'invalid', msg: 'Registration changed. Refresh and scan again.' } };
+  }
+  return { httpStatus: 200, userId: reg.userId, body: { status: 'checked_in', msg: 'Checked in.', checkedInAt, attendee: reg.user } };
 }
 
-router.post('/:eventId/check-in', authMiddleware, async (c) => {
+router.post('/:eventId/check-in', authMiddleware, rateLimiter(100, { scope: 'user' }), async (c) => {
   const requestId = generateRequestId();
   const eventId = c.req.param('eventId');
   const body = await readJson(c);
@@ -2529,7 +2546,7 @@ router.post('/:eventId/check-in', authMiddleware, async (c) => {
 // Before doors open the scanner downloads the roster, validates scans on the
 // device without network, and posts the queued scans when back online.
 
-router.get('/:eventId/check-in/roster', authMiddleware, async (c) => {
+router.get('/:eventId/check-in/roster', authMiddleware, rateLimiter(10, { scope: 'user' }), async (c) => {
   const requestId = generateRequestId();
   const eventId = c.req.param('eventId');
   const prisma = c.get('prisma');
@@ -2563,11 +2580,12 @@ router.get('/:eventId/check-in/roster', authMiddleware, async (c) => {
 
 const MAX_OFFLINE_SKEW_MS = 3 * 24 * 60 * 60 * 1000;
 
-router.post('/:eventId/check-in/batch', authMiddleware, async (c) => {
+router.post('/:eventId/check-in/batch', authMiddleware, rateLimiter(10, { scope: 'user' }), async (c) => {
   const requestId = generateRequestId();
   const eventId = c.req.param('eventId');
   const body = await readJson(c);
-  const items: any[] = Array.isArray(body?.items) ? body.items.slice(0, 500) : [];
+  const items: any[] = Array.isArray(body?.items) ? body.items : [];
+  if (items.length > 500) return c.json({ msg: 'Send up to 500 scans per batch.' }, 400);
   if (items.length === 0) return c.json({ msg: 'items is required' }, 400);
 
   const prisma = c.get('prisma');

@@ -163,7 +163,7 @@ router.post('/:offerId/click', async (c) => {
 
 // ── GET /analytics/all (admin) ────────────────────────────────
 
-router.get('/analytics/all', authMiddleware, adminCoreAuthMiddleware, async (c) => {
+router.get('/analytics/all', adminCoreAuthMiddleware, async (c) => {
   const prisma = c.get('prisma');
   const offers = await prisma.offer.findMany({
     orderBy: { createdAt: 'desc' },
@@ -175,7 +175,7 @@ router.get('/analytics/all', authMiddleware, adminCoreAuthMiddleware, async (c) 
 
 // ── PATCH /:offerId/status (admin) ────────────────────────────
 
-router.patch('/:offerId/status', authMiddleware, adminCoreAuthMiddleware, async (c) => {
+router.patch('/:offerId/status', adminCoreAuthMiddleware, async (c) => {
   const requestId = generateRequestId();
   const offerId = c.req.param('offerId');
   const prisma = c.get('prisma');
@@ -187,7 +187,7 @@ router.patch('/:offerId/status', authMiddleware, adminCoreAuthMiddleware, async 
 
 // ── PUT /:offerId (admin) ─────────────────────────────────────
 
-router.put('/:offerId', authMiddleware, adminCoreAuthMiddleware, async (c) => {
+router.put('/:offerId', adminCoreAuthMiddleware, async (c) => {
   const requestId = generateRequestId();
   const offerId = c.req.param('offerId');
   let body: any;

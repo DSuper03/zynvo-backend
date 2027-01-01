@@ -17,6 +17,7 @@ type WindowEntry = { count: number; resetAt: number };
 const store = new Map<string, WindowEntry>();
 
 const FALLBACK_WINDOW_MS = 60 * 1000;
+const MAX_LOCAL_KEYS = 10_000;
 
 /** Bindings exist for these per-minute limits; a route's limit rounds up to the next one. */
 const BINDING_LIMITS = [5, 10, 20, 30, 100] as const;
@@ -38,9 +39,13 @@ export const clientIp = (c: Context<HonoEnv>): string => {
 /**
  * @param limit  Max requests per client per minute on this route
  */
-export const rateLimiter = (limit = 100): MiddlewareHandler<HonoEnv> => {
+export const rateLimiter = (limit = 100, options?: { scope?: 'user'; bucket?: string }): MiddlewareHandler<HonoEnv> => {
   return async (c, next) => {
-    const key = `${c.req.method}:${c.req.routePath}:${clientIp(c)}`;
+    const byUser = options?.scope === 'user';
+    const identity = byUser ? c.get('userId') : clientIp(c);
+    if (!identity) return c.json({ msg: 'Please login' }, 401);
+    const bucket = options?.bucket ?? `${c.req.method}:${c.req.routePath}`;
+    const key = `${bucket}:${byUser ? 'user' : 'ip'}:${identity}`;
 
     const binding = bindingFor(c, limit);
     if (binding) {
@@ -56,7 +61,19 @@ export const rateLimiter = (limit = 100): MiddlewareHandler<HonoEnv> => {
     const now = Date.now();
     const entry = store.get(key);
 
-    if (!entry || now > entry.resetAt) {
+    if (!entry || now >= entry.resetAt) {
+      // Local development has no Cloudflare counters. Keep its window bounded.
+      if (store.size >= MAX_LOCAL_KEYS) {
+        for (const [k, v] of store) {
+          if (v.resetAt > now) break;
+          store.delete(k);
+        }
+        if (store.size >= MAX_LOCAL_KEYS) {
+          c.header('Retry-After', '60');
+          return c.json({ msg: 'Too many requests, please try again later.' }, 429);
+        }
+      }
+      if (entry) store.delete(key);
       store.set(key, { count: 1, resetAt: now + FALLBACK_WINDOW_MS });
       await next();
       return;
