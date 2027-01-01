@@ -7,6 +7,8 @@ on:
       - 'prisma/**'
       - 'test/leaderboard*.test.ts'
       - 'test/event-referrals.test.ts'
+      - 'test/worker/access-controls.test.ts'
+      - 'test/worker/fakePrisma.ts'
       - 'package*.json'
       - 'tsconfig*.json'
       - '.github/workflows/leaderboard-check.yml'
@@ -36,6 +38,8 @@ jobs:
       LEADERBOARD_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/leaderboard_test
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -45,5 +49,7 @@ jobs:
       - run: npx prisma validate
       - run: npm run type-check
       - run: npm run type-check:worker
+      - name: Worker session and organizer access checks
+        run: npx vitest run test/worker/access-controls.test.ts test/worker/participantsRoundTrips.test.ts test/worker/clubLogo.test.ts test/clerk-login-duplicates.test.ts --maxWorkers=2
       - run: npm run test:leaderboard
       - run: npx vitest run test/event-referrals.test.ts

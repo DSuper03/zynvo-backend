@@ -34,6 +34,7 @@ describe('GET /friends-going', () => {
   it('survives one transient database failure on the follow lookup', async () => {
     const findMany = vi.fn().mockRejectedValueOnce(TRANSIENT_DB).mockResolvedValueOnce([]);
     const prisma = {
+      user: { findUnique: async () => ({ email: "user@example.test" }) },
       follow: { findMany },
       userEvents: { groupBy: async () => [{ eventId: 'e1', _count: { _all: 3 } }], findMany: async () => [] },
     };

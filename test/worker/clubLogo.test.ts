@@ -28,10 +28,10 @@ const put = async (clubId: string, logo: unknown, userId?: string) => {
 };
 
 async function setup() {
-  const head = await db.user.create({ data: { email: 'head@x.com', password: '' } });
-  const core = await db.user.create({ data: { email: 'core@x.com', password: '' } });
-  const outsider = await db.user.create({ data: { email: 'out@x.com', password: '' } });
-  const otherCore = await db.user.create({ data: { email: 'othercore@x.com', password: '' } });
+  const head = await db.user.create({ data: { isVerified: true, email: 'head@x.com', password: '' } });
+  const core = await db.user.create({ data: { isVerified: true, email: 'core@x.com', password: '' } });
+  const outsider = await db.user.create({ data: { isVerified: true, email: 'out@x.com', password: '' } });
+  const otherCore = await db.user.create({ data: { isVerified: true, email: 'othercore@x.com', password: '' } });
   const club = await db.clubs.create({ data: { name: 'Demo Club', founderEmail: head.email, coremember1: core.email, profilePicUrl: null } });
   await db.clubs.create({ data: { name: 'Other', founderEmail: 'h2@x.com', coremember1: otherCore.email } });
   return { head, core, outsider, otherCore, club };

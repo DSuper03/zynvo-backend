@@ -8,7 +8,6 @@ import webhooksRouter from './routes/webhooks';
 
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
-import { logger as honoLogger } from 'hono/logger';
 import type { CFEnv, HonoEnv } from './types';
 import { prismaMiddleware } from './middleware/prisma';
 import { invalidateReadCache } from './middleware/read-cache';
@@ -73,7 +72,15 @@ app.use('*', async (c, next) => {
 });
 
 // ── Request logger ────────────────────────────────────────────
-app.use('*', honoLogger());
+// Record the route pattern only. Raw URLs can contain private IDs and codes.
+app.use('*', async (c, next) => {
+  const start = Date.now();
+  await next();
+  logger.info('request', {
+    method: c.req.method, route: c.req.routePath ?? 'unmatched',
+    status: c.res.status, elapsedMs: Date.now() - start,
+  });
+});
 
 // ── Maintenance gate (runs before alerts and the database) ────
 app.use('*', maintenanceMiddleware);

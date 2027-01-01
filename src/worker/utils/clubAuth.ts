@@ -94,7 +94,8 @@ export const ownedClub = async (prisma: any, userId: string, clubId: string | un
     prisma.clubs.findUnique({ where: { id: clubId } }),
   ]);
   if (!user || !club) return null;
-  return realEmail(club.founderEmail) === realEmail(user.email) ? club : null;
+  const owner = realEmail(club.founderEmail);
+  return owner && owner === realEmail(user.email) ? club : null;
 };
 
 /** Normalise a head title: collapse whitespace, strip control characters, 1-40 characters. */

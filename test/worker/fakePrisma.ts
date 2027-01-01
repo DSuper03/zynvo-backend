@@ -28,6 +28,10 @@ function matches(row: Row, where: Row | undefined): boolean {
         if ('none' in cond && value.some((r: Row) => matches(r, cond.none))) return false;
         continue;
       }
+      if (key === 'event' && value) {
+        if (!matches(value, cond)) return false;
+        continue;
+      }
       if (!isOperatorObject(cond)) {
         // compound unique key, e.g. { userId_clubId: { userId, clubId } }
         if (!matches(row, cond)) return false;
@@ -103,7 +107,9 @@ class Model {
     const hits = this.rows.filter((r) => matches(r, where));
     for (const row of hits) {
       this.conflict({ ...row, ...data }, row);
-      Object.assign(row, data);
+      for (const [key, value] of Object.entries(data)) {
+        row[key] = typeof value?.increment === 'number' ? row[key] + value.increment : value;
+      }
     }
     return { count: hits.length };
   }
@@ -160,7 +166,7 @@ class EventModel extends Model {
 export function createFakePrisma() {
   const db = {
     user: new Model(
-      () => ({ createdAt: new Date(), isVerified: false, clubId: null, profileAvatar: null, name: null, clerkId: null }),
+      () => ({ createdAt: new Date(), sessionVersion: 0, isVerified: false, clubId: null, profileAvatar: null, name: null, clerkId: null }),
       [(rows, c) => rows.some((r) => r.email === c.email)],
     ),
     clubs: new ClubsModel(() => ({

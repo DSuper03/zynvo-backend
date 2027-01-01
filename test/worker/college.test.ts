@@ -64,7 +64,7 @@ describe('routes', () => {
     const club = await db.clubs.create({
       data: { name: 'Robotics', collegeName: 'Netaji Subhash Chandra', collegeStudentsOnly: true, founderEmail: 'h@x.com' },
     });
-    const user = await db.user.create({ data: { email: 'u@x.com', password: '', collegeName: 'Netaji Subhash Chanda Kolkata' } });
+    const user = await db.user.create({ data: { isVerified: true, email: 'u@x.com', password: '', collegeName: 'Netaji Subhash Chanda Kolkata' } });
     const token = await sign({ id: user.id, exp: Math.floor(Date.now() / 1000) + 3600 }, ENV.JWT_SECRET);
     const r = await req('POST', `/api/v1/user/joinClub/${club.id}`, token);
     expect(r.status).toBe(200);
@@ -75,13 +75,13 @@ describe('routes', () => {
     const club = await db.clubs.create({
       data: { name: 'Robotics', collegeName: 'Netaji Subhash Engineering College', collegeStudentsOnly: true, founderEmail: 'h@x.com' },
     });
-    const user = await db.user.create({ data: { email: 'u@x.com', password: '', collegeName: 'Netaji Subhash University' } });
+    const user = await db.user.create({ data: { isVerified: true, email: 'u@x.com', password: '', collegeName: 'Netaji Subhash University' } });
     const token = await sign({ id: user.id, exp: Math.floor(Date.now() / 1000) + 3600 }, ENV.JWT_SECRET);
     expect((await req('POST', `/api/v1/user/joinClub/${club.id}`, token)).status).toBe(403);
   });
 
   it('GET /colleges suggests existing spellings, merging case/spacing variants, most used first', async () => {
-    const add = (collegeName: string) => db.user.create({ data: { email: `${Math.random()}@x.com`, password: '', collegeName } });
+    const add = (collegeName: string) => db.user.create({ data: { isVerified: true, email: `${Math.random()}@x.com`, password: '', collegeName } });
     await add('Netaji Subhash Chandra'); await add('Netaji Subhash Chandra'); await add('netaji  subhash chandra');
     await add('Netaji Subhash University');
     await add('not joined');

@@ -40,5 +40,5 @@ describe('real Prisma SQL events against disposable PostgreSQL', () => {
       expect(counts.total).toBe(executed.length);
       expect(counts.byStatement.get('SELECT')).toBe(executed.length);
     } finally { await client.$disconnect(); }
-  });
+  }, 30_000); // Starting the in-memory Postgres alone can take several seconds.
 });

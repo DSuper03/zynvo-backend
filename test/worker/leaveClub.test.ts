@@ -26,7 +26,7 @@ const leave = async (userId: string, clubId: string) => {
 
 describe('POST /leaveClub/:id', () => {
   it('leaves a club joined through a membership row', async () => {
-    const u = await db.user.create({ data: { email: 'a@x.com', password: '' } });
+    const u = await db.user.create({ data: { isVerified: true, email: 'a@x.com', password: '' } });
     await db.userClubMembership.create({ data: { userId: u.id, clubId: 'c1' } });
     await db.userClubMembership.create({ data: { userId: u.id, clubId: 'c2' } });
     expect(await leave(u.id, 'c1')).toBe(200);
@@ -34,7 +34,7 @@ describe('POST /leaveClub/:id', () => {
   });
 
   it('leaves a legacy-only club (User.clubId, no membership row) and clears the pointer', async () => {
-    const u = await db.user.create({ data: { email: 'b@x.com', password: '', clubId: 'old', clubName: 'Old Club' } });
+    const u = await db.user.create({ data: { isVerified: true, email: 'b@x.com', password: '', clubId: 'old', clubName: 'Old Club' } });
     expect(await leave(u.id, 'old')).toBe(200);
     const after = (await db.user.findUnique({ where: { id: u.id } }))!;
     expect(after.clubId).toBeNull();
@@ -42,7 +42,7 @@ describe('POST /leaveClub/:id', () => {
   });
 
   it('clears both when the club is in the membership table and the legacy pointer', async () => {
-    const u = await db.user.create({ data: { email: 'c@x.com', password: '', clubId: 'c1', clubName: 'C1' } });
+    const u = await db.user.create({ data: { isVerified: true, email: 'c@x.com', password: '', clubId: 'c1', clubName: 'C1' } });
     await db.userClubMembership.create({ data: { userId: u.id, clubId: 'c1' } });
     expect(await leave(u.id, 'c1')).toBe(200);
     expect(db.userClubMembership.rows).toHaveLength(0);
@@ -50,14 +50,14 @@ describe('POST /leaveClub/:id', () => {
   });
 
   it('keeps the legacy pointer when leaving a different club', async () => {
-    const u = await db.user.create({ data: { email: 'd@x.com', password: '', clubId: 'main', clubName: 'Main' } });
+    const u = await db.user.create({ data: { isVerified: true, email: 'd@x.com', password: '', clubId: 'main', clubName: 'Main' } });
     await db.userClubMembership.create({ data: { userId: u.id, clubId: 'other' } });
     expect(await leave(u.id, 'other')).toBe(200);
     expect((await db.user.findUnique({ where: { id: u.id } }))!.clubId).toBe('main');
   });
 
   it('400s when the user is not in the club at all', async () => {
-    const u = await db.user.create({ data: { email: 'e@x.com', password: '' } });
+    const u = await db.user.create({ data: { isVerified: true, email: 'e@x.com', password: '' } });
     expect(await leave(u.id, 'nope')).toBe(400);
   });
 });

@@ -94,3 +94,50 @@ describe('club email privacy', () => {
     }
   });
 });
+
+describe('unpublished club events', () => {
+  const DAY = 86_400_000;
+  const event = (id: string, extra: Record<string, unknown> = {}) =>
+    ({ id, EventName: id, Venue: 'Hall', posterUrl: null, announcements: [], applicationStatus: 'open', publishAt: null, ...extra });
+
+  async function setupEvents() {
+    const people = await setup();
+    const events = [
+      event('live'),
+      event('released', { publishAt: new Date(Date.now() - DAY) }),
+      event('cancelled', { applicationStatus: 'cancelled' }),
+      event('scheduled', { publishAt: new Date(Date.now() + DAY) }),
+      event('draft', { applicationStatus: 'draft' }),
+    ];
+    const findUnique = db.clubs.findUnique.bind(db.clubs);
+    db.clubs.findUnique = (async (args: any) => {
+      const club = await findUnique(args);
+      return club && args.select?.events ? { ...club, events } : club;
+    }) as any;
+    return people;
+  }
+  const listed = async (clubId: string, as?: { id: string }) => {
+    const res = await get(`/api/v1/clubs/${clubId}`, as);
+    expect(res.status).toBe(200);
+    return (await res.json() as any).club.events;
+  };
+
+  it('hides scheduled and draft events from the public, members and other users', async () => {
+    const { member, stranger, club } = await setupEvents();
+    for (const as of [undefined, member, stranger]) {
+      expect((await listed(club.id, as)).map((e: any) => e.id)).toEqual(['live', 'released', 'cancelled']);
+    }
+  });
+
+  it('still shows every event to heads, core members and site admins', async () => {
+    const { founder, head, core, admin, club } = await setupEvents();
+    for (const as of [founder, head, core, admin]) {
+      expect((await listed(club.id, as)).map((e: any) => e.id)).toEqual(['live', 'released', 'cancelled', 'scheduled', 'draft']);
+    }
+  });
+
+  it('keeps the event fields the same as before', async () => {
+    const { club } = await setupEvents();
+    expect(Object.keys((await listed(club.id))[0]).sort()).toEqual(['EventName', 'Venue', 'announcements', 'id', 'posterUrl']);
+  });
+});

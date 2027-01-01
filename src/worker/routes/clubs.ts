@@ -10,6 +10,7 @@ import { sameCollege } from '../utils/college';
 import { addCoreMembersByEmail, parseEmails, settleLegacyClubInvites } from '../coreInvites';
 import { queueClubEmail } from '../clubEmail';
 import { coreInviteRevokedEmail } from '../emails/coreTeam';
+import { isScheduled } from '../event-publish';
 import { notifyClubDeleted } from '../utils/event-notifications';
 import type { FcmConfig } from '../fcm';
 
@@ -221,6 +222,7 @@ router.get('/:id', async (c) => {
         events: {
           select: {
             id: true, EventName: true, Venue: true, startDate: true, endDate: true, posterUrl: true,
+            applicationStatus: true, publishAt: true, // only to hide unpublished events below
             announcements: { select: { id: true, Title: true, Description: true } },
           },
         },
@@ -237,7 +239,7 @@ router.get('/:id', async (c) => {
     // Signed-in answers depend on who is asking: keep them out of shared caches.
     if (viewerId) c.header('Cache-Control', 'private, no-store');
     c.header('Vary', 'Authorization');
-    const seesEmails = !!viewer && (isClubManager(club, viewer.id, viewer.email) || isAdminEmail(c.env, viewer.email));
+    const runsClub = !!viewer && (isClubManager(club, viewer.id, viewer.email) || isAdminEmail(c.env, viewer.email));
     // Heads are listed without emails; founder first.
     const founder = club.founderEmail?.trim().toLowerCase();
     const heads = (club.heads ?? [])
@@ -246,9 +248,13 @@ router.get('/:id', async (c) => {
       .sort((a: any, b: any) => Number(b.isFounder) - Number(a.isFounder) || +new Date(a.createdAt) - +new Date(b.createdAt))
       .map(({ createdAt: _createdAt, ...h }: any) => h);
     const founderUserId = club.heads?.find((h: any) => h.user?.email?.toLowerCase() === founder)?.userId ?? null;
-    const merged = { ...withAllMembers(club), heads: undefined };
+    // Drafts and scheduled events stay private to the people running the club until they go live.
+    const events = (club.events ?? [])
+      .filter((e) => runsClub || (e.applicationStatus !== 'draft' && !isScheduled(e)))
+      .map(({ applicationStatus: _status, publishAt: _publishAt, ...e }) => e);
+    const merged = { ...withAllMembers(club), heads: undefined, events };
     const redacted = redactClubEmails(merged, founderUserId);
-    const body = seesEmails
+    const body = runsClub
       ? {
           ...merged, founderId: redacted.founderId, founderName: redacted.founderName,
           members: merged.members.map((m: any) => (m.id === redacted.founderId ? { ...m, role: 'founder' } : m)),

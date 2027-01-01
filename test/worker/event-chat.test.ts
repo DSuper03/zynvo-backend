@@ -21,7 +21,7 @@ function fixture(enabled: boolean, attending: boolean, verdict: unknown = 'safe'
   app.route('/events', events);
   async function request(body?: unknown, query = '') {
     const env = { JWT_SECRET: 'test-secret', AI: { run: vi.fn().mockResolvedValue(verdict) } };
-    const token = await sign({ id: 'u' }, env.JWT_SECRET);
+    const token = await sign({ id: 'u', exp: Math.floor(Date.now() / 1000) + 60 }, env.JWT_SECRET);
     return app.request('/events/event/e/chat' + query, {
       method: body === undefined ? 'GET' : 'POST',
       headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },

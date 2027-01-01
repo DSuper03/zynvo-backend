@@ -9,7 +9,7 @@ const env = { JWT_SECRET: 'vote-test-secret', NODE_ENV: 'test' } as any;
 function setup(transaction: any) {
   const app = new Hono<HonoEnv>();
   app.use('*', async (c, next) => {
-    c.set('prisma', { $transaction: transaction } as any);
+    c.set('prisma', { user: { findUnique: async () => ({ email: 'viewer@example.test' }) }, $transaction: transaction } as any);
     await next();
   });
   app.route('/post', posts);

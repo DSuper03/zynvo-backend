@@ -102,11 +102,11 @@ async function fillCoreSlot(prisma: any, clubId: string, email: string): Promise
 const coreEmailsOf = (club: any) => CORE_SLOTS.map((s) => club[s]).filter(slotFilled).map(lower);
 
 /** Case-insensitive lookup of users by email (one equals filter per address). */
-export async function findUsersByEmails(prisma: any, emails: string[]): Promise<{ id: string; email: string }[]> {
+export async function findUsersByEmails(prisma: any, emails: string[]): Promise<{ id: string; email: string; isVerified: boolean | null }[]> {
   if (emails.length === 0) return [];
   return prisma.user.findMany({
     where: { OR: emails.map((email) => ({ email: { equals: email, mode: 'insensitive' } })) },
-    select: { id: true, email: true },
+    select: { id: true, email: true, isVerified: true },
   });
 }
 
@@ -175,7 +175,7 @@ export async function addCoreMembersByEmail(
     if (email === founder || core.has(email)) { results.push({ email, status: 'already_member' }); continue; }
 
     const user = userByEmail.get(email);
-    if (!user) {
+    if (!user?.isVerified) {
       if (invited.has(email)) { results.push({ email, status: 'already_invited' }); continue; }
       if (free <= 0) { results.push({ email, status: 'team_full' }); continue; }
       const expiresAt = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);

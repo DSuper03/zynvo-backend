@@ -8,7 +8,7 @@ const findUnique = vi.fn();
 const app = new Hono<HonoEnv>();
 const env = { JWT_SECRET: 'a-test-secret-with-at-least-32-characters' } as any;
 app.use('*', async (c, next) => {
-  c.set('prisma', { user: { findUnique } } as any);
+  c.set('prisma', { user: { findUnique: (args: any) => args.where.sessionVersion === 0 ? { email: 'viewer@example.test' } : findUnique(args) } } as any);
   await next();
 });
 app.route('/user', userRouter);

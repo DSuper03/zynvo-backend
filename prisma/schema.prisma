@@ -21,6 +21,7 @@ model User {
   createdAt     DateTime       @default(now())
   profileAvatar String?
   isVerified    Boolean?       @default(false)
+  sessionVersion Int           @default(0)
   vToken        String?
   ValidFor      Int?
   expiryToken   Int?

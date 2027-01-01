@@ -10,11 +10,11 @@ async function setup(user: unknown) {
   const findUnique = vi.fn().mockResolvedValue(user);
   const app = new Hono<HonoEnv>();
   app.use('*', async (c, next) => {
-    c.set('prisma', { user: { findUnique } } as HonoEnv['Variables']['prisma']);
+    c.set('prisma', { user: { findUnique: (args: any) => args.where.sessionVersion === 0 ? { email: 'viewer@example.test' } : findUnique(args) } } as HonoEnv['Variables']['prisma']);
     await next();
   });
   app.route('/api/v1/user', userRouter);
-  const token = await sign({ id: 'signed-in-user' }, env.JWT_SECRET);
+  const token = await sign({ id: 'signed-in-user', exp: Math.floor(Date.now() / 1000) + 60 }, env.JWT_SECRET);
   function request(query = '', authenticated = true) {
     return app.request('/api/v1/user/getUser' + query, {
       headers: authenticated ? { authorization: `Bearer ${token}` } : {},

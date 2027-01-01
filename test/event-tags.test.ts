@@ -169,12 +169,19 @@ describe('GET /search with tags', () => {
   const get = (app: Hono, url: string) =>
     app.request(url, { method: 'GET' }, { NODE_ENV: 'test' }, execCtx);
 
+  const published = {
+    AND: [
+      { applicationStatus: { not: 'draft' } },
+      { OR: [{ publishAt: null }, { publishAt: { lte: expect.any(Date) } }] },
+    ],
+  };
+
   it('filters by an exact normalised tag', async () => {
     const { prisma, findMany } = searchPrisma();
     const res = await get(appWith(prisma), '/search?tag=%20Hackathon%20');
     expect(res.status).toBe(200);
     expect(findMany.mock.calls[0][0].where).toEqual({
-      AND: [{ tags: { has: 'hackathon' } }, { OR: [{ publishAt: null }, { publishAt: { lte: expect.any(Date) } }] }],
+      AND: [{ tags: { has: 'hackathon' } }, published],
     });
   });
 
@@ -197,7 +204,7 @@ describe('GET /search with tags', () => {
   it('a blank or symbol-only tag adds no filter, only the published-events filter', async () => {
     const { prisma, findMany } = searchPrisma();
     await get(appWith(prisma), '/search?tag=%3C%3E');
-    expect(findMany.mock.calls[0][0].where).toEqual({ AND: [{ OR: [{ publishAt: null }, { publishAt: { lte: expect.any(Date) } }] }] });
+    expect(findMany.mock.calls[0][0].where).toEqual({ AND: [published] });
   });
 });
 
