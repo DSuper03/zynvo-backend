@@ -36,8 +36,13 @@ describe('isScheduled', () => {
 });
 
 describe('publishedWhere', () => {
-  it('lets through unscheduled and due events', () => {
+  it('lets through unscheduled and due events, but never drafts', () => {
     const at = new Date(now);
-    expect(publishedWhere(at)).toEqual({ OR: [{ publishAt: null }, { publishAt: { lte: at } }] });
+    expect(publishedWhere(at)).toEqual({
+      AND: [
+        { applicationStatus: { not: 'draft' } },
+        { OR: [{ publishAt: null }, { publishAt: { lte: at } }] },
+      ],
+    });
   });
 });
