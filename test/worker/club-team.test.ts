@@ -29,7 +29,7 @@ beforeEach(() => {
     if (String(url).includes('zoho')) {
       const body = JSON.parse(init.body);
       sentMail.push({ to: body.to[0].email_address.address, subject: body.subject });
-      return new Response(JSON.stringify({ data: [{ code: 'EM_104' }] }), { status: 200 });
+      return new Response(JSON.stringify({ data: [{ code: 'EM_104' }] }), { status: 201 });
     }
     throw new Error(`unexpected fetch ${url}`);
   }));
@@ -60,6 +60,23 @@ const addHead = (clubId: string, as: { id: string }, email: string, title?: stri
   call('POST', `/api/v1/clubs/${clubId}/heads`, { as, body: { email, title } });
 
 describe('club heads', () => {
+  it('only lists managed clubs and distinguishes editing from core access', async () => {
+    const owner = await user('owner@tmsl.test');
+    const other = await user('other@tmsl.test');
+    const headClub = await club('Photography', owner);
+    const coreClub = await club('Music', other);
+    await db.clubs.update({where:{id:coreClub.id},data:{coremember1:owner.email}});
+    await club('Unrelated', await user('third@tmsl.test'));
+    const path = '/api/v1/clubs/managed/leadership';
+    expect((await call('GET',path)).status).toBe(401);
+    const response = await call('GET',path,{as:owner});
+    expect(response.headers.get('cache-control')).toContain('no-store');
+    const data=await response.json();
+    expect(data.clubs).toHaveLength(2);
+    expect(data.clubs).toContainEqual({id:headClub.id,name:headClub.name,canEdit:true});
+    expect(data.clubs).toContainEqual({id:coreClub.id,name:coreClub.name,canEdit:false});
+  });
+
   it('allows up to three heads with custom titles, and only heads can add', async () => {
     const founder = await user('pramit@tmsl.test');
     const a = await user('joint@tmsl.test');
@@ -84,6 +101,11 @@ describe('club heads', () => {
     ]);
     expect(JSON.stringify(team)).not.toContain('@');
     expect(sentMail.map((m) => m.to).sort()).toEqual([a.email, b.email]);
+    const alerts = await db.notification.findMany({where:{type:'club_head_added'}});
+    expect(alerts.map((n:any)=>n.userId).sort()).toEqual([a.id,b.id].sort());
+    const managed = await (await call('GET','/api/v1/clubs/managed/leadership',{as:founder})).json();
+    expect(managed.clubs).toEqual([{id:eclectica.id,name:eclectica.name,canEdit:true}]);
+    expect(JSON.stringify(managed)).not.toContain('@');
     expect(await db.userClubMembership.count({ where: { clubId: eclectica.id } })).toBe(2);
   });
 
@@ -199,6 +221,7 @@ describe('parent and sub-clubs', () => {
     const { requestId, status } = await res.json();
     expect(status).toBe('PENDING');
     expect(sentMail.map((m) => m.to)).toEqual([pf.email]);
+    expect(await db.notification.findMany({where:{type:'club_link_request'}})).toMatchObject([{userId:pf.id}]);
     expect((await db.clubs.findUnique({ where: { id: child.id } }))!.parentClubId).toBeNull();
 
     const pending = await (await call('GET', `/api/v1/clubs/${parent.id}/link-requests`, { as: pf })).json();
@@ -209,6 +232,7 @@ describe('parent and sub-clubs', () => {
     expect((await db.clubs.findUnique({ where: { id: child.id } }))!.parentClubId).toBe(parent.id);
     expect((await call('POST', `/api/v1/clubs/link-requests/${requestId}/approve`, { as: pf })).status).toBe(404);
 
+    expect(await db.notification.findMany({where:{type:'club_link_decision'}})).toMatchObject([{userId:cf.id}]);
     const parentTeam = await (await call('GET', `/api/v1/clubs/${parent.id}/team`)).json();
     expect(parentTeam.subClubs.map((s: any) => s.name)).toEqual(['Qzone-Eclectica']);
     const childTeam = await (await call('GET', `/api/v1/clubs/${child.id}/team`)).json();

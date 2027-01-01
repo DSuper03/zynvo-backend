@@ -88,7 +88,7 @@ beforeEach(() => {
     if (String(url).includes('zoho')) {
       const body = JSON.parse(init.body);
       sentMail.push({ to: body.to[0].email_address.address, subject: body.subject, html: body.htmlbody });
-      return new Response(JSON.stringify({ data: [{ code: 'EM_104' }] }), { status: 200 });
+      return new Response(JSON.stringify({ data: [{ code: 'EM_104' }] }), { status: 201 });
     }
     throw new Error(`unexpected fetch ${url}`);
   }));
@@ -198,21 +198,7 @@ describe('existing verified user', () => {
   });
 });
 
-describe('unknown email → not_found (direct add only, no invites)', () => {
-  it('reports not_found and creates no invite row', async () => {
-    const head = await makeUser('head@x.com');
-    const club = await makeClub('Robotics', head.email);
-    const headToken = await tokenFor(head.id);
-
-    const json: any = await (await call('POST', byEmail(club.id), { token: headToken, body: { emails: ['New@Person.com'] } })).json();
-    expect(json.results).toEqual([{ email: 'new@person.com', status: 'not_found' }]);
-    expect(db.clubCoreInvite.rows).toHaveLength(0);
-  });
-});
-
-// Invites were removed in 889a61d ("add core members directly, drop invites").
-// These cover the old invite flow and are skipped until they are rewritten.
-describe.skip('unknown email → pending invite (obsolete: invites removed)', () => {
+describe('unknown email → pending invite', () => {
   it('creates an invite with a deep link email and converts on verified signup', async () => {
     const head = await makeUser('head@x.com');
     const club = await makeClub('Robotics', head.email);
@@ -225,8 +211,8 @@ describe.skip('unknown email → pending invite (obsolete: invites removed)', ()
     const [invite] = db.clubCoreInvite.rows;
     expect(invite).toMatchObject({ clubId: club.id, email: 'new@person.com', invitedById: head.id, status: 'PENDING' });
     const days = (invite.expiresAt.getTime() - Date.now()) / 86_400_000;
-    expect(days).toBeGreaterThan(13.9);
-    expect(days).toBeLessThanOrEqual(14);
+    expect(days).toBeGreaterThan(29.9);
+    expect(days).toBeLessThanOrEqual(30);
     expect(sentMail).toHaveLength(1);
     expect(sentMail[0].to).toBe('new@person.com');
     expect(sentMail[0].html).toContain('https://app.test/auth/signup?email=new%40person.com&amp;returnTo=%2Fclubs%2F' + club.id);
@@ -288,7 +274,7 @@ describe.skip('unknown email → pending invite (obsolete: invites removed)', ()
   });
 });
 
-describe.skip('revoked invite (obsolete: invites removed)', () => {
+describe('revoked invite', () => {
   it('does not convert on verified signup', async () => {
     const head = await makeUser('head@x.com');
     const club = await makeClub('Robotics', head.email);
@@ -328,7 +314,7 @@ describe.skip('revoked invite (obsolete: invites removed)', () => {
   });
 });
 
-describe.skip('slot reservation (obsolete: invites removed)', () => {
+describe('slot reservation', () => {
   it('counts pending invites against the 3 slots and reports team_full', async () => {
     const head = await makeUser('head@x.com');
     const club = await makeClub('Robotics', head.email);

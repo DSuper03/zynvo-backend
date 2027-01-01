@@ -19,6 +19,9 @@ import { sameCollege } from '../utils/college';
 import {
   MAX_CLUB_HEADS, cleanHeadTitle, ensureMembership, headEmails, isClubHead,
 } from '../utils/clubAuth';
+import { clubTeamSelect, managedByWhere } from '../utils/clubAuth';
+import { createNotification } from '../utils/notification';
+import { logger } from '../logger';
 import { queueClubEmail } from '../clubEmail';
 import {
   clubHeadAddedEmail, clubHeadRemovedEmail, clubLinkDecisionEmail, clubLinkRequestEmail,
@@ -28,6 +31,32 @@ const router = new Hono<HonoEnv>();
 
 const clubUrl = (c: Context<HonoEnv>, clubId: string) =>
   `${(c.env.FE_URL || 'https://www.zynvosocial.com').replace(/\/$/, '')}/clubs/${clubId}`;
+
+// The switcher must never expose emails or unrelated memberships.
+router.get('/managed/leadership', authMiddleware, async c => {
+  const db = c.get('prisma');
+  const userId = c.get('userId');
+  const user = await db.user.findUnique({where:{id:userId},select:{email:true}});
+  c.header('Cache-Control','private, no-store');
+  if (!user) return c.json({clubs:[]},404);
+  const clubs = await db.clubs.findMany({
+    where:managedByWhere(userId,user.email),
+    select:{id:true,name:true,...clubTeamSelect}, orderBy:{name:'asc'},
+  });
+  return c.json({clubs:clubs.map(club=>({
+    id:club.id, name:club.name, canEdit:isClubHead(club,userId,user.email),
+  })), isAdmin:isAdminEmail(c.env,user.email)});
+});
+
+function alertMembers(c:Context<HonoEnv>, recipients:Promise<string[]>, clubId:string, type:string, title:string, body:string) {
+  const env=c.env;
+  const db=c.get('prisma');
+  const task=recipients.then(ids=>Promise.all([...new Set(ids)].map(userId=>createNotification(db,{
+    projectId:env.FIREBASE_PROJECT_ID, clientEmail:env.FIREBASE_CLIENT_EMAIL, privateKey:env.FIREBASE_PRIVATE_KEY,
+  },{userId,type,title,body,push:true,data:{clubId,route:'/clubs/'+clubId}}))))
+    .catch(()=>logger.warn('Club alert failed',{clubId,type}));
+  try { c.executionCtx.waitUntil(task); } catch { void task; }
+}
 
 const readJson = async (c: Context<HonoEnv>): Promise<any> => {
   try { return await c.req.json(); } catch { return {}; }
@@ -110,6 +139,7 @@ router.get('/:clubId/team', async (c) => {
     return c.json({
       heads: orderedHeads(club).map((h) => publicHead(h, club.founderEmail)),
       maxHeads: MAX_CLUB_HEADS,
+      usedSeats: seatsUsed(club),
       parentClub: club.parentClub ?? null,
       subClubs: club.subClubs ?? [],
     }, 200);
@@ -166,6 +196,8 @@ router.post('/:clubId/heads', authMiddleware, rateLimiter(10), async (c) => {
     if (result.status === 'full') {
       return jsonError(c, requestId, `A club can have at most ${MAX_CLUB_HEADS} heads. Remove one first.`, 409);
     }
+    alertMembers(c, Promise.resolve([target.id]), clubId, 'club_head_added',
+      `You're now ${title} of ${club.name}`, 'Open the club to manage its team and events.');
     queueClubEmail(c, target.email, target.name || target.email, clubHeadAddedEmail({
       clubName: club.name, title, inviterName: caller.name || 'A club head', url: clubUrl(c, clubId),
     }));
@@ -291,10 +323,15 @@ router.post('/:clubId/parent', authMiddleware, rateLimiter(10), async (c) => {
     if (direct) {
       return c.json({ msg: `${child.name} is now listed under ${parent.name}`, status: 'APPROVED', requestId: request.id }, 201);
     }
-    for (const email of headEmails(parent)) {
+    const recipients = headEmails(parent);
+    alertMembers(c, prisma.user.findMany({
+      where: {email:{in:recipients,mode:'insensitive'}},select:{id:true},
+    }).then((users:{id:string}[])=>users.map(u=>u.id)), parent.id, 'club_link_request',
+      'New sub-club request', `${child.name} wants to join ${parent.name}. Review it in Admin controls.`);
+    for (const email of recipients) {
       queueClubEmail(c, email, email, clubLinkRequestEmail({
         childName: child.name, parentName: parent.name, requesterName: caller.name || 'A club head',
-        url: clubUrl(c, parent.id),
+        url: `${(c.env.FE_URL || 'https://www.zynvosocial.com').replace(/\/$/, '')}/admin/${parent.id}#leadership`,
       }));
     }
     return c.json({ msg: `Request sent to the heads of ${parent.name}`, status: 'PENDING', requestId: request.id }, 201);
@@ -407,6 +444,8 @@ router.post('/link-requests/:id/:action', authMiddleware, rateLimiter(10), async
     if (action !== 'cancel' && child && parent) {
       const requester = await prisma.user.findUnique({ where: { id: request.requestedById }, select: { email: true, name: true } });
       if (requester) {
+        alertMembers(c, Promise.resolve([request.requestedById]), child.id, 'club_link_decision',
+          `Sub-club request ${status === 'APPROVED' ? 'approved' : 'declined'}`, `${child.name} and ${parent.name}`);
         queueClubEmail(c, requester.email, requester.name || requester.email, clubLinkDecisionEmail({
           childName: child.name, parentName: parent.name, approved: status === 'APPROVED', url: clubUrl(c, child.id),
         }));
