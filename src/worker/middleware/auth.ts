@@ -1,5 +1,5 @@
 import type { Context, MiddlewareHandler } from 'hono';
-import { clubTeamSelect, headedByWhere, isClubManager, managedByWhere } from '../utils/clubAuth';
+import { clubTeamSelect, isClubManager, managedByWhere } from '../utils/clubAuth';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { verify } from 'hono/jwt';
 import type { HonoEnv } from '../types';
@@ -22,31 +22,50 @@ export const isAdminEmail = (env: { ADMIN_EMAILS?: string }, email: string | nul
 };
 
 // ── authMiddleware ─────────────────────────────────────────────
-// Verifies Bearer JWT, sets userId + isVerified on context variables.
+// Both private routes and personalised public reads must honour revocation.
+async function activeSession(c: Context<HonoEnv>, eventId?: string) {
+  const token = /^Bearer ([^\s]+)$/i.exec(c.req.header('authorization') ?? '')?.[1];
+  if (!token || !c.env.JWT_SECRET) return null;
+  let claims;
+  try {
+    claims = await verify(token, c.env.JWT_SECRET, 'HS256');
+  } catch {
+    return null;
+  }
+  // Existing expiring tokens predate the version column and belong to version 0.
+  const { id, exp, sv = 0 } = claims;
+  if (typeof id !== 'string' || !id.trim() || typeof exp !== 'number' ||
+      !Number.isSafeInteger(exp) || exp <= Math.floor(Date.now() / 1000) ||
+      typeof sv !== 'number' || !Number.isSafeInteger(sv) || sv < 0) return null;
+  const prisma = c.get('prisma');
+  // Participant views can fetch the hosting team in the same round trip.
+  const [user, event] = await Promise.all([
+    prisma.user.findUnique({
+      where: { id, isVerified: true, sessionVersion: sv },
+      select: { email: true },
+    }),
+    eventId ? prisma.event.findUnique({
+      where: { id: eventId },
+      select: { club: { select: clubTeamSelect } },
+    }) : null,
+  ]);
+  return user ? { id, email: user.email, version: sv, event } : null;
+}
+
+async function authenticate(c: Context<HonoEnv>, eventId?: string) {
+  c.header('Cache-Control', 'private, no-store');
+  const session = await activeSession(c, eventId);
+  if (!session) return null;
+  c.set('userId', session.id);
+  c.set('userEmail', session.email);
+  c.set('sessionVersion', session.version);
+  c.set('isVerified', true);
+  return session;
+}
 
 export const authMiddleware: MiddlewareHandler<HonoEnv> = async (c, next) => {
-  const authHeader = c.req.header('authorization') ?? c.req.header('Authorization');
-  if (!authHeader?.startsWith('Bearer ')) {
-    return c.json({ msg: 'Please login' }, toStatus(401));
-  }
-  const token = authHeader.split(' ')[1];
-  if (!token) return c.json({ msg: 'Please login' }, toStatus(401));
-
-  try {
-    const decoded = await verify(token, c.env.JWT_SECRET, 'HS256');
-    if (typeof decoded !== 'object' || !decoded || !('id' in decoded)) {
-      return c.json({ msg: 'Invalid token format' }, toStatus(401));
-    }
-    c.set('userId', decoded.id as string);
-    c.set('isVerified', (decoded.isVerified as boolean) ?? false);
-    await next();
-  } catch (err: any) {
-    logger.warn('JWT verification failed', { error: err.message });
-    if (err.message?.includes('expired')) {
-      return c.json({ msg: 'Token expired' }, toStatus(401));
-    }
-    return c.json({ msg: 'Invalid token' }, toStatus(401));
-  }
+  if (!await authenticate(c)) return c.json({ msg: 'Please login' }, 401);
+  await next();
 };
 
 // ── optionalUserId ─────────────────────────────────────────────
@@ -54,15 +73,8 @@ export const authMiddleware: MiddlewareHandler<HonoEnv> = async (c, next) => {
 // caller's id, or null for anonymous / invalid tokens (never rejects).
 
 export const optionalUserId = async (c: Context<HonoEnv>): Promise<string | null> => {
-  const authHeader = c.req.header('authorization');
-  const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null;
-  if (!token) return null;
-  try {
-    const decoded = await verify(token, c.env.JWT_SECRET, 'HS256');
-    return typeof decoded === 'object' && decoded && 'id' in decoded ? (decoded.id as string) : null;
-  } catch {
-    return null;
-  }
+  if (c.req.header('authorization')) c.header('Cache-Control', 'private, no-store');
+  return (await activeSession(c))?.id ?? null;
 };
 
 // ── adminAuthMiddleware ────────────────────────────────────────
@@ -72,20 +84,15 @@ export const adminAuthMiddleware: MiddlewareHandler<HonoEnv> = async (c, next) =
   const userId = c.get('userId');
   if (!userId) return c.json({ message: 'Please login' }, toStatus(401));
 
-  const prisma = c.get('prisma');
-  const user = await prisma.user.findUnique({ where: { id: userId }, select: { email: true } });
-  if (!user) return c.json({ message: 'User not found' }, toStatus(404));
-
-
-  if (!isAdminEmail(c.env, user.email)) {
+  if (!isAdminEmail(c.env, c.get('userEmail'))) {
     return c.json({ message: 'Access denied. Administrator privileges required.' }, toStatus(403));
   }
   await next();
 };
 
 // ── clubHeadAuthMiddleware ─────────────────────────────────────
-// Must run after authMiddleware. Validates the caller is a club founder
-// and sets clubId / clubName / clubCollege on context variables.
+// Bind event creation to a club managed by the caller. Clients without a
+// club selection keep their existing first-managed-club behavior.
 
 export const clubHeadAuthMiddleware: MiddlewareHandler<HonoEnv> = async (c, next) => {
   const userId = c.get('userId');
@@ -94,15 +101,15 @@ export const clubHeadAuthMiddleware: MiddlewareHandler<HonoEnv> = async (c, next
   const prisma = c.get('prisma');
 
   try {
-    const user = await prisma.user.findUnique({
-      where: { id: userId },
-      select: { email: true },
-    });
-    if (!user) return c.json({ message: 'User not found' }, toStatus(404));
-
+    const email = c.get('userEmail');
+    const body = await c.req.json().catch(() => null);
+    const clubId = body?.clubId;
+    if (clubId != null && (typeof clubId !== 'string' || !clubId.trim())) {
+      return c.json({ message: 'Invalid club id' }, 400);
+    }
     // Club head (founder or added head) or core member
     const club = await prisma.clubs.findFirst({
-      where: managedByWhere(userId, user.email),
+      where: { ...managedByWhere(userId, email), ...(clubId ? { id: clubId } : {}) },
       select: { id: true, name: true, collegeName: true },
     });
     if (!club) {
@@ -112,7 +119,6 @@ export const clubHeadAuthMiddleware: MiddlewareHandler<HonoEnv> = async (c, next
       );
     }
 
-    c.set('userEmail', user.email);
     c.set('clubId', club.id);
     c.set('clubName', club.name);
     c.set('clubCollege', club.collegeName);
@@ -136,22 +142,20 @@ export const specificClubHeadAuthMiddleware: MiddlewareHandler<HonoEnv> = async 
   const prisma = c.get('prisma');
 
   try {
-    const user = await prisma.user.findUnique({ where: { id: userId }, select: { email: true } });
-    if (!user) return c.json({ message: 'User not found' }, toStatus(404));
-
-    let bodyEventId: string | undefined;
-    if (c.req.header('content-type')?.includes('application/json')) {
-      // Hono caches the parsed body, so handlers can still call c.req.json()
+    const email = c.get('userEmail');
+    const clubIdParam = c.req.param('clubId');
+    // Authorize the path resource. Only the speaker creation route has no path id.
+    let eventId = c.req.param('eventId') || c.req.param('id');
+    if (!eventId && !clubIdParam) {
       const body = await c.req.json().catch(() => null);
-      bodyEventId = typeof body?.eventId === 'string' ? body.eventId : undefined;
+      if (typeof body?.eventId !== 'string' || !body.eventId.trim()) {
+        return c.json({ message: 'Event id required' }, 400);
+      }
+      eventId = body.eventId;
     }
 
-    const eventId =
-      c.req.param('eventId') || bodyEventId || c.req.query('eventId') || c.req.param('id');
-    const clubIdParam = c.req.param('clubId');
-
     const clubSelect = { id: true, name: true, ...clubTeamSelect } as const;
-    const isManager = (club: Parameters<typeof isClubManager>[0]) => isClubManager(club, userId, user.email);
+    const isManager = (club: Parameters<typeof isClubManager>[0]) => isClubManager(club, userId, email);
 
     if (eventId) {
       const event = await prisma.event.findUnique({
@@ -182,16 +186,8 @@ export const specificClubHeadAuthMiddleware: MiddlewareHandler<HonoEnv> = async 
       }
       c.set('clubId', club.id);
       c.set('clubName', club.name);
-    } else {
-      const club = await prisma.clubs.findFirst({ where: headedByWhere(userId, user.email), select: { id: true, name: true } });
-      if (!club) {
-        return c.json({ message: 'Access denied. Only club heads can perform this action.' }, toStatus(403));
-      }
-      c.set('clubId', club.id);
-      c.set('clubName', club.name);
     }
 
-    c.set('userEmail', user.email);
     await next();
   } catch (err: any) {
     logger.error('specificClubHeadAuthMiddleware error', { error: err.message });
@@ -200,31 +196,14 @@ export const specificClubHeadAuthMiddleware: MiddlewareHandler<HonoEnv> = async 
 };
 
 // ── adminCoreAuthMiddleware ────────────────────────────────────
-// Must run after authMiddleware. Allows site admins OR club core members
-// for routes that need event-level admin access.
+// Authenticates and authorizes the site admin or the hosting team.
 
 export const adminCoreAuthMiddleware: MiddlewareHandler<HonoEnv> = async (c, next) => {
-  const userId = c.get('userId');
-  if (!userId) return c.json({ message: 'Please login' }, toStatus(401));
-
-  const prisma = c.get('prisma');
   const eventId = c.req.param('id') || c.req.param('eventId');
-
-  // The user lookup and the event + hosting club lookup don't depend on each
-  // other, so they run together instead of one after another. For site admins
-  // the event query is unused but costs no extra wall time.
-  const [user, event] = await Promise.all([
-    prisma.user.findUnique({ where: { id: userId }, select: { email: true } }),
-    eventId
-      ? prisma.event.findUnique({
-        where: { id: eventId },
-        select: { club: { select: clubTeamSelect } },
-      })
-      : Promise.resolve(null),
-  ]);
-  if (!user) return c.json({ message: 'User not found' }, toStatus(404));
-
-  if (isAdminEmail(c.env, user.email)) {
+  const session = await authenticate(c, eventId);
+  if (!session) return c.json({ message: 'Please login' }, 401);
+  const { id: userId, email, event } = session;
+  if (isAdminEmail(c.env, email)) {
     await next();
     return;
   }
@@ -236,7 +215,7 @@ export const adminCoreAuthMiddleware: MiddlewareHandler<HonoEnv> = async (c, nex
   const club = event.club;
   if (!club) return c.json({ message: 'Club not found' }, toStatus(404));
 
-  if (isClubManager(club, userId, user.email)) { await next(); return; }
+  if (isClubManager(club, userId, email)) { await next(); return; }
 
   return c.json({ message: 'Access denied' }, toStatus(403));
 };

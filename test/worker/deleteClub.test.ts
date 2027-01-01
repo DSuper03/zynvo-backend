@@ -28,12 +28,12 @@ const del = async (clubId: string, userId: string, confirmName?: string) => {
 };
 
 async function setup() {
-  const head = await db.user.create({ data: { email: 'head@x.com', password: '' } });
-  const core = await db.user.create({ data: { email: 'core@x.com', password: '' } });
+  const head = await db.user.create({ data: { isVerified: true, email: 'head@x.com', password: '' } });
+  const core = await db.user.create({ data: { isVerified: true, email: 'core@x.com', password: '' } });
   const club = await db.clubs.create({ data: { name: 'Robotics Club', founderEmail: head.email, coremember1: core.email } });
   const other = await db.clubs.create({ data: { name: 'Other', founderEmail: 'o@x.com' } });
   // a member whose legacy pointer targets the club (ON DELETE CASCADE in the DB)
-  const legacyMember = await db.user.create({ data: { email: 'm@x.com', password: '', clubId: club.id, clubName: club.name } });
+  const legacyMember = await db.user.create({ data: { isVerified: true, email: 'm@x.com', password: '', clubId: club.id, clubName: club.name } });
   await db.event.create({ data: { clubId: club.id, EventName: 'Hack' } });
   await db.event.create({ data: { clubId: other.id, EventName: 'Keep me' } });
   return { head, core, club, other, legacyMember };
@@ -55,7 +55,7 @@ describe('POST /clubs/:clubId/delete', () => {
 
   it('core members and others cannot delete', async () => {
     const { core, club } = await setup();
-    const stranger = await db.user.create({ data: { email: 's@x.com', password: '' } });
+    const stranger = await db.user.create({ data: { isVerified: true, email: 's@x.com', password: '' } });
     expect(await del(club.id, core.id, 'Robotics Club')).toBe(403);
     expect(await del(club.id, stranger.id, 'Robotics Club')).toBe(403);
     expect(await db.clubs.findUnique({ where: { id: club.id } })).not.toBeNull();

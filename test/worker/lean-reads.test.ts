@@ -51,7 +51,7 @@ it('scopes private views and leaves the inbox and event history unloaded', async
   expect(await (await read('/notifications?view=badge')).json()).toEqual({ unreadCount: 5 });
   expect(db.notification.count).toHaveBeenCalledWith({ where: { userId: 'me', read: false } });
   expect((await read('/user/getUser?view=clubs')).status).toBe(200);
-  const args = db.user.findUnique.mock.calls[0][0];
+  const args = db.user.findUnique.mock.calls.at(-1)![0];
   expect(args.where).toEqual({ id: 'me' });
   expect(args.select.clubMemberships).toBeTruthy();
   expect(args.select.eventAttended).toBeUndefined();

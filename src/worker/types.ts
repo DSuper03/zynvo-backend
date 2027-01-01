@@ -35,8 +35,6 @@ export type CFEnv = {
   SENDGRID_API_KEY?: string;
   SENDGRID_FROM?: string;
   SENDGRID_CONTACT_FROM?: string;
-  /** 'true' once every client sends a Clerk session token to clerkLogin. */
-  REQUIRE_CLERK_TOKEN?: string;
   /** Shared with the Next.js proxy; marks requests whose x-zynvo-client-ip can be trusted. */
   INTERNAL_PROXY_SECRET?: string;
   /** Telegram bot for alerts and the daily digest (set as secrets). */
@@ -78,6 +76,7 @@ export type ChatRole = 'Club founder' | 'Club head' | 'Organiser' | 'Core team' 
 export type HonoVariables = {
   chatRoleFor: (author: { id: string; email: string }) => ChatRole;
   userId: string;
+  sessionVersion: number;
   isVerified: boolean;
   userEmail: string;
   // club head context (set by clubHeadAuth middleware)

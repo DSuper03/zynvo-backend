@@ -11,18 +11,37 @@ import { logger } from '../logger';
 import { sendMail } from '../mail';
 import { signupVerificationEmail, resendVerificationEmail } from '../emails/verification';
 import { resetPasswordEmail } from '../emails/password';
-import { verifyClerkSession, isClerkConfigured, setClerkPassword, ensureClerkUserForEmail, type ClerkSession } from '../clerk';
+import { verifyClerkSession, isClerkConfigured, setClerkPassword, ensureClerkUserForEmail } from '../clerk';
 import { convertPendingCoreInvites } from '../coreInvites';
 import { cleanCollegeName, isPlaceholderCollege } from '../utils/college';
 
 const router = new Hono<HonoEnv>();
 
+router.use('*', async (c, next) => {
+  await next();
+  // This router shares its mount path with public user reads.
+  if (c.req.method === 'POST' || c.req.method === 'PUT') c.header('Cache-Control', 'private, no-store');
+});
+
 // Backend JWTs expire after 30 days; clients sign in again (or re-sync from
 // their Clerk session) after that.
 const TOKEN_TTL_SECONDS = 60 * 60 * 24 * 30;
 
-const issueToken = (payload: Record<string, unknown>, secret: string) =>
-  sign({ ...payload, exp: Math.floor(Date.now() / 1000) + TOKEN_TTL_SECONDS }, secret);
+type SessionUser = {
+  id: string;
+  sessionVersion: number;
+  email: string;
+  profileAvatar: string | null;
+  name: string | null;
+};
+
+// Only copy claims used by clients, even when Prisma returned the whole row.
+const issueToken = (user: SessionUser, secret: string) =>
+  sign({
+    id: user.id, email: user.email, pfp: user.profileAvatar, name: user.name,
+    sv: user.sessionVersion, isVerified: true,
+    exp: Math.floor(Date.now() / 1000) + TOKEN_TTL_SECONDS,
+  }, secret);
 
 const MIN_PASSWORD_LENGTH = 8;
 
@@ -30,12 +49,11 @@ const MIN_PASSWORD_LENGTH = 8;
 
 const signupSchema = z.object({
   email: z.string().email(),
-  password: z.string().min(1),
+  password: z.string().min(MIN_PASSWORD_LENGTH),
   name: z.string().min(1),
   phone: z.string().optional(),
 });
 
-const newPWschema = z.object({ password: z.string().min(1) });
 
 // ── POST /signup ──────────────────────────────────────────────
 
@@ -100,19 +118,21 @@ router.post('/signup', rateLimiter(20), turnstileGuard, async (c) => {
 
 // ── POST /login (password fallback) ──────────────────────────
 
-router.post('/password-login', rateLimiter(30), async (c) => {
+const loginLimit = rateLimiter(30, { bucket: 'sign-in' });
+
+router.post('/password-login', loginLimit, async (c) => {
   const requestId = generateRequestId();
   let body: any;
   try { body = await c.req.json(); } catch { return jsonError(c, requestId, 'Invalid JSON', 400); }
 
-  const { email, password } = body;
-  if (!email || !password) return jsonError(c, requestId, 'Email and password are required', 400);
+  const { email, password } = body ?? {};
+  if (typeof email !== 'string' || !email || typeof password !== 'string' || !password) return jsonError(c, requestId, 'Email and password are required', 400);
 
   const prisma = c.get('prisma');
   try {
     const user = await prisma.user.findUnique({
       where: { email },
-      select: { id: true, email: true, password: true, isVerified: true, profileAvatar: true, name: true },
+      select: { id: true, email: true, password: true, isVerified: true, profileAvatar: true, name: true, sessionVersion: true },
     });
 
     if (!user) return jsonError(c, requestId, 'Invalid email or password', 404);
@@ -123,10 +143,7 @@ router.post('/password-login', rateLimiter(30), async (c) => {
     // Verified account proved its email → accept pending core-team invites.
     await convertPendingCoreInvites(prisma, c.env, user, c);
 
-    const token = await issueToken(
-      { id: user.id, email: user.email, pfp: user.profileAvatar, name: user.name },
-      c.env.JWT_SECRET,
-    );
+    const token = await issueToken(user, c.env.JWT_SECRET);
     return c.json({ msg: 'login success', token }, 200);
   } catch (err: any) {
     logger.error(`[${requestId}] login error`, { error: err.message });
@@ -141,54 +158,52 @@ const loginHandler: Handler<HonoEnv> = async (c) => {
   let body: any;
   try { body = await c.req.json(); } catch { return jsonError(c, requestId, 'Invalid JSON', 400); }
 
-  const { email, name, clerkId, collegeName, avatarUrl, imgUrl, password } = body;
+  const { email, name, clerkId, collegeName, avatarUrl, imgUrl, password } = body ?? {};
+  if (typeof email !== 'string' || !email) return jsonError(c, requestId, 'Email is required', 400);
   const prisma = c.get('prisma');
 
   // No clerkId → fall back to password login
   if (!clerkId) {
-    if (!email || !password) return jsonError(c, requestId, 'Email and password are required', 400);
+    if (typeof password !== 'string' || !password) return jsonError(c, requestId, 'Email and password are required', 400);
     const user = await prisma.user.findUnique({
       where: { email },
-      select: { id: true, email: true, password: true, isVerified: true, profileAvatar: true, name: true },
+      select: { id: true, email: true, password: true, isVerified: true, profileAvatar: true, name: true, sessionVersion: true },
     });
     if (!user) return jsonError(c, requestId, 'Invalid email or password', 404);
     if (!user.isVerified) return jsonError(c, requestId, 'please verify yourself', 403);
     if (!bcrypt.compareSync(password, user.password)) return jsonError(c, requestId, 'Invalid email or password', 403);
     await convertPendingCoreInvites(prisma, c.env, user, c);
-    const token = await issueToken({ id: user.id, email: user.email, pfp: user.profileAvatar, name: user.name }, c.env.JWT_SECRET);
+    const token = await issueToken(user, c.env.JWT_SECRET);
     return c.json({ msg: 'login success', token }, 200);
   }
 
-  if (!email) return jsonError(c, requestId, 'Missing required fields', 400);
   const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
   if (!emailRegex.test(email)) return jsonError(c, requestId, 'Invalid email format', 400);
 
   // The body's email/clerkId are only trusted once the caller proves the Clerk
   // session behind them. Clients send `clerkToken` (Clerk getToken()); it must
   // be valid and the email must be one of that Clerk user's verified emails.
-  let session: ClerkSession | null = null;
-  if (body.clerkToken && isClerkConfigured(c.env)) {
-    const result = await verifyClerkSession(c.env, String(body.clerkToken));
-    if (!result.ok) {
-      logger.warn(`[${requestId}] clerk session rejected`, {
-        reason: result.reason,
-        detail: result.detail,
-        email,
-        notify: true,
-      });
-      if (result.reason === 'unavailable') {
-        return jsonError(c, requestId, 'Sign-in is temporarily unavailable. Please try again.', 503);
-      }
-      return jsonError(c, requestId, 'Your session has expired. Please sign in again.', 401);
-    }
-    session = result.session;
-    if (!session.emails.includes(String(email).toLowerCase())) {
-      return jsonError(c, requestId, 'This email does not belong to your account.', 403);
-    }
-  } else if (c.env.REQUIRE_CLERK_TOKEN === 'true') {
+  if (typeof body.clerkToken !== 'string' || !body.clerkToken) {
     return jsonError(c, requestId, 'Please update the app and sign in again.', 401);
   }
-  const verifiedClerkId = session?.clerkId ?? clerkId;
+  if (!isClerkConfigured(c.env)) {
+    return jsonError(c, requestId, 'Sign-in is temporarily unavailable. Please try again.', 503);
+  }
+  const result = await verifyClerkSession(c.env, body.clerkToken);
+  if (!result.ok) {
+    logger.warn(`[${requestId}] clerk session rejected`, {
+      reason: result.reason,
+      notify: result.reason === 'unavailable',
+    });
+    if (result.reason === 'unavailable') {
+      return jsonError(c, requestId, 'Sign-in is temporarily unavailable. Please try again.', 503);
+    }
+    return jsonError(c, requestId, 'Your session has expired. Please sign in again.', 401);
+  }
+  if (!result.session.emails.includes(String(email).toLowerCase()) || result.session.clerkId !== clerkId) {
+    return jsonError(c, requestId, 'This email does not belong to your account.', 403);
+  }
+  const verifiedClerkId = result.session.clerkId;
 
   try {
     let user: Awaited<ReturnType<typeof prisma.user.findUnique>> = null;
@@ -200,17 +215,11 @@ const loginHandler: Handler<HonoEnv> = async (c) => {
           return jsonError(c, requestId, 'No account found with this email. Please sign up first.', 404);
         }
 
-        // Without a verified session (older app builds), only the Clerk account
-        // already linked to this user may sign in as them.
-        if (user && !session && user.clerkId !== clerkId) {
-          return jsonError(c, requestId, 'Please update the app and sign in again.', 401);
-        }
-
         if (user) {
           const updateData: Record<string, unknown> = {};
           if (user.clerkId !== verifiedClerkId) updateData.clerkId = verifiedClerkId;
           // A verified Clerk session proves this email; older rows stayed false.
-          if (session && !user.isVerified) updateData.isVerified = true;
+          if (!user.isVerified) updateData.isVerified = true;
           // Signing in may set a first college, but not replace one while ID checks are on.
           const collegeLocked = c.env.COLLEGE_ID_CHECK === 'true' && !isPlaceholderCollege(user.collegeName);
           if (collegeName && !collegeLocked && !isPlaceholderCollege(collegeName)) updateData.collegeName = cleanCollegeName(collegeName);
@@ -242,11 +251,9 @@ const loginHandler: Handler<HonoEnv> = async (c) => {
     }
     if (!user) return jsonError(c, requestId, 'Sign-in is temporarily unavailable. Please try again.', 503);
 
-    // Only a verified Clerk session proves the email; legacy clients without
-    // a clerkToken never convert invites.
-    if (session) await convertPendingCoreInvites(prisma, c.env, user, c);
+    await convertPendingCoreInvites(prisma, c.env, user, c);
 
-    const token = await issueToken({ id: user.id, email: user.email, pfp: user.profileAvatar, name: user.name }, c.env.JWT_SECRET);
+    const token = await issueToken(user, c.env.JWT_SECRET);
     return c.json({ msg: 'login success', token }, 200);
   } catch (err: any) {
     logger.error(`[${requestId}] clerkLogin error`, { error: err.message });
@@ -254,23 +261,23 @@ const loginHandler: Handler<HonoEnv> = async (c) => {
   }
 };
 
-router.post('/login', rateLimiter(30), loginHandler);
+router.post('/login', loginLimit, loginHandler);
 
 // ── POST /clerkLogin ──────────────────────────────────────────
 // Alias kept for frontend compatibility. Shares the /login handler: a redirect
 // breaks behind the Next.js proxy, which cannot replay a streamed POST body.
 
-router.post('/clerkLogin', rateLimiter(30), loginHandler);
+router.post('/clerkLogin', loginLimit, loginHandler);
 
 // ── POST /checkUserExists ─────────────────────────────────────
 
-router.post('/checkUserExists', async (c) => {
+router.post('/checkUserExists', rateLimiter(30), async (c) => {
   const requestId = generateRequestId();
   let body: any;
   try { body = await c.req.json(); } catch { return jsonError(c, requestId, 'Invalid JSON', 400); }
 
-  const { email } = body;
-  if (!email) return jsonError(c, requestId, 'Email is required', 400);
+  const { email } = body ?? {};
+  if (typeof email !== 'string' || !email.trim()) return jsonError(c, requestId, 'Email is required', 400);
 
   const prisma = c.get('prisma');
   const user = await prisma.user.findUnique({
@@ -287,18 +294,18 @@ router.post('/checkUserExists', async (c) => {
 
 // ── POST /syncWithClerk ───────────────────────────────────────
 
-router.post('/syncWithClerk', rateLimiter(20), async (c) => {
+router.post('/syncWithClerk', loginLimit, rateLimiter(20), async (c) => {
   const requestId = generateRequestId();
   let body: any;
   try { body = await c.req.json(); } catch { return jsonError(c, requestId, 'Invalid JSON', 400); }
 
-  const { email, password } = body;
-  if (!email || !password) return jsonError(c, requestId, 'Email and password are required', 400);
+  const { email, password } = body ?? {};
+  if (typeof email !== 'string' || !email || typeof password !== 'string' || !password) return jsonError(c, requestId, 'Email and password are required', 400);
 
   const prisma = c.get('prisma');
   const user = await prisma.user.findUnique({
     where: { email },
-    select: { id: true, email: true, password: true, name: true, clerkId: true, isVerified: true, profileAvatar: true },
+    select: { id: true, email: true, password: true, name: true, clerkId: true, isVerified: true, profileAvatar: true, sessionVersion: true },
   });
 
   if (!user) return jsonError(c, requestId, 'No account found with this email.', 404);
@@ -308,7 +315,7 @@ router.post('/syncWithClerk', rateLimiter(20), async (c) => {
 
   await convertPendingCoreInvites(prisma, c.env, user, c);
 
-  const token = await issueToken({ id: user.id, email: user.email, pfp: user.profileAvatar, name: user.name }, c.env.JWT_SECRET);
+  const token = await issueToken(user, c.env.JWT_SECRET);
   return c.json({ msg: 'login success', token }, 200);
 });
 
@@ -395,10 +402,12 @@ router.post('/reset-password/confirm', rateLimiter(10), async (c) => {
       && user.resetTokenHash === await sha256Hex(token);
     if (!user || !valid) return jsonError(c, requestId, 'This reset link is invalid or has expired.', 400);
 
-    await prisma.user.update({
-      where: { id: user.id },
-      data: { password: bcrypt.hashSync(password, 10), resetTokenHash: null, resetTokenExpiry: null },
+    const passwordHash = bcrypt.hashSync(password, 10);
+    const changed = await prisma.user.updateMany({
+      where: { id: user.id, resetTokenHash: user.resetTokenHash, resetTokenExpiry: { gt: new Date() } },
+      data: { password: passwordHash, ...revokeSessions },
     });
+    if (!changed.count) return jsonError(c, requestId, 'This reset link is invalid or has expired.', 400);
     if (user.clerkId && !(await setClerkPassword(c.env, user.clerkId, password))) {
       logger.warn(`[${requestId}] could not sync reset password to Clerk`, { userId: user.id });
     }
@@ -486,8 +495,7 @@ router.post('/reset-password/clerk', rateLimiter(10), async (c) => {
       where: { id: user.id },
       data: {
         password: bcrypt.hashSync(password, 10),
-        resetTokenHash: null,
-        resetTokenExpiry: null,
+        ...revokeSessions,
         ...(user.clerkId ? {} : { clerkId }),
       },
     });
@@ -513,7 +521,7 @@ router.post('/ResendEmail', rateLimiter(5), turnstileGuard, async (c) => {
     const vToken = randomHex(20);
     await prisma.user.update({
       where: { email },
-      data: { vToken, expiryToken: Math.floor(Date.now() / 1000) },
+      data: { vToken, expiryToken: Math.floor(Date.now() / 1000), ValidFor: 86400000 },
     });
 
     const url = `${appOrigin(c)}/verification-mail?token=${vToken}&email=${encodeURIComponent(email)}`;
@@ -532,7 +540,7 @@ router.post('/ResendEmail', rateLimiter(5), turnstileGuard, async (c) => {
 
 // ── POST /verify ──────────────────────────────────────────────
 
-router.post('/verify', async (c) => {
+router.post('/verify', rateLimiter(10), async (c) => {
   const requestId = generateRequestId();
   const vToken = c.req.query('vToken');
   if (!vToken) return jsonError(c, requestId, 'bad response, invalid token', 404);
@@ -540,7 +548,7 @@ router.post('/verify', async (c) => {
   const prisma = c.get('prisma');
   const user = await prisma.user.findFirst({
     where: { vToken },
-    select: { id: true, expiryToken: true, ValidFor: true },
+    select: { id: true, email: true, name: true, profileAvatar: true, sessionVersion: true, expiryToken: true, ValidFor: true },
   });
 
   if (!user) return jsonError(c, requestId, 'no user found, Invalid token', 400);
@@ -549,33 +557,36 @@ router.post('/verify', async (c) => {
   const currentTime = Math.floor(Date.now() / 1000);
   const validFor = user.ValidFor as number;
 
-  if (currentTime - expTime > validFor / 1000) return jsonError(c, requestId, 'expired', 400);
+  if (!expTime || !validFor || currentTime - expTime >= validFor / 1000) return jsonError(c, requestId, 'expired', 400);
 
-  const verified = await prisma.user.update({
-    where: { id: user.id },
-    data: { isVerified: true },
-    select: { id: true, email: true, isVerified: true },
+  const consumed = await prisma.user.updateMany({
+    where: { id: user.id, vToken, sessionVersion: user.sessionVersion },
+    data: { isVerified: true, vToken: null, expiryToken: null, ValidFor: null },
   });
+  if (!consumed.count) return jsonError(c, requestId, 'Invalid verification link', 400);
+  const verified = { id: user.id, email: user.email, isVerified: true };
 
   // Email just verified → accept pending core-team invites for it.
   await convertPendingCoreInvites(prisma, c.env, verified, c);
 
-  const token = await issueToken({ id: verified.id, isVerified: verified.isVerified }, c.env.JWT_SECRET);
+  const token = await issueToken(user, c.env.JWT_SECRET);
   return c.json({ msg: 'Verified successfully', token }, 200);
 });
 
 // ── PUT /reset-password ───────────────────────────────────────
 
-router.put('/reset-password', authMiddleware, async (c) => {
+router.put('/reset-password', rateLimiter(5), authMiddleware, async (c) => {
   const requestId = generateRequestId();
   const userId = c.get('userId');
   let body: any;
   try { body = await c.req.json(); } catch { return jsonError(c, requestId, 'Invalid JSON', 400); }
 
   // The website sends `oldPassword`; Express read `password`. Accept both.
-  const password = body.password ?? body.oldPassword;
-  const { newPassword } = body;
-  if (!password || !newPassword) return jsonError(c, requestId, 'invalid password format', 400);
+  const password = body?.password ?? body?.oldPassword;
+  const newPassword = body?.newPassword;
+  if (typeof password !== 'string' || !password || typeof newPassword !== 'string' || newPassword.length < MIN_PASSWORD_LENGTH) {
+    return jsonError(c, requestId, 'Invalid password format', 400);
+  }
 
   const prisma = c.get('prisma');
   const user = await prisma.user.findUnique({ where: { id: userId }, select: { id: true, password: true } });
@@ -583,8 +594,29 @@ router.put('/reset-password', authMiddleware, async (c) => {
 
   if (!bcrypt.compareSync(password, user.password)) return jsonError(c, requestId, 'Current password is incorrect', 403);
 
-  await prisma.user.update({ where: { id: user.id }, data: { password: bcrypt.hashSync(newPassword, 10) } });
+  const changed = await prisma.user.updateMany({
+    where: { id: user.id, sessionVersion: c.get('sessionVersion') },
+    data: { password: bcrypt.hashSync(newPassword, 10), ...revokeSessions },
+  });
+  if (!changed.count) return jsonError(c, requestId, 'Please sign in again', 401);
   return c.json({ msg: 'password updated successfully' }, 200);
 });
+
+const revokeSessions = {
+  sessionVersion: { increment: 1 },
+  resetTokenHash: null, resetTokenExpiry: null, vToken: null, expiryToken: null,
+};
+
+router.post('/logout-all', rateLimiter(5), authMiddleware, async (c) => {
+  await c.get('prisma').user.updateMany({
+    where: { id: c.get('userId'), sessionVersion: c.get('sessionVersion') },
+    data: revokeSessions,
+  });
+  return c.body(null, 204);
+});
+
+// The web upload handler checks the same account state and shared per-user
+// allowance before parsing multipart data or contacting the image service.
+router.post('/upload-access', authMiddleware, rateLimiter(20, { scope: 'user', bucket: 'uploads' }), (c) => c.body(null, 204));
 
 export default router;

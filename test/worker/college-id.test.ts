@@ -48,8 +48,8 @@ const me = () => prisma.user.findUnique({ where: { id: 'u1' } });
 
 beforeEach(async () => {
   prisma = createFakePrisma();
-  await prisma.user.create({ data: { id: 'u1', email: 'a@x.in', name: 'Asha Roy', collegeName: 'Old College' } });
-  token = await sign({ id: 'u1' }, 's');
+  await prisma.user.create({ data: { isVerified: true, id: 'u1', email: 'a@x.in', name: 'Asha Roy', collegeName: 'Old College' } });
+  token = await sign({ id: 'u1', exp: Math.floor(Date.now() / 1000) + 60 }, 's');
   answer = reply();
   aiRun.mockClear();
 });
